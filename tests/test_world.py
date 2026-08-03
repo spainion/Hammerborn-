@@ -1,0 +1,1241 @@
+#!/usr/bin/env python3
+"""Test suite. Run with: python3 -m pytest tests/ -q   (or: python3 tests/test_world.py)"""
+import os
+import sys
+import subprocess
+import json
+import shutil
+import tempfile
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, "src"))
+from wandering_age.paths import connect  # noqa: E402
+
+
+def test_database_present():
+    con = connect(readonly=True)
+    n = con.execute("SELECT COUNT(*) FROM sqlite_master WHERE type='table'").fetchone()[0]
+    con.close()
+    assert n >= 60, f"expected 60+ tables, found {n}"
+
+
+def test_no_orphan_city_factions():
+    con = connect(readonly=True)
+    bad = con.execute(
+        "SELECT name FROM cities WHERE faction NOT IN (SELECT id FROM factions) AND faction NOT IN ('none','')"
+    ).fetchall()
+    con.close()
+    assert not bad, f"cities with unknown factions: {[r['name'] for r in bad]}"
+
+
+def test_bands_cover_full_range():
+    con = connect(readonly=True)
+    for kind in ("sanity", "morality"):
+        covered = set()
+        for r in con.execute("SELECT lo,hi FROM bands WHERE kind=?", (kind,)):
+            rng = set(range(r["lo"], r["hi"] + 1))
+            assert not (covered & rng), f"{kind} bands overlap"
+            covered |= rng
+        assert covered >= set(range(0, 101)), f"{kind} bands leave gaps"
+    con.close()
+
+
+def test_encounter_tables_cover_d20():
+    con = connect(readonly=True)
+    for (tbl,) in con.execute("SELECT DISTINCT tbl FROM encounters").fetchall():
+        covered = set()
+        for r in con.execute("SELECT lo,hi FROM encounters WHERE tbl=?", (tbl,)):
+            covered |= set(range(r["lo"], r["hi"] + 1))
+        assert covered >= set(range(1, 21)), f"{tbl} does not cover 1-20"
+    con.close()
+
+
+def test_every_violent_act_has_a_cultural_teaching():
+    con = connect(readonly=True)
+    missing = []
+    for r in con.execute("SELECT id FROM acts WHERE category='violence'"):
+        n = con.execute("SELECT COUNT(*) FROM conscience_weights WHERE act=?", (r["id"],)).fetchone()[0]
+        if n == 0:
+            missing.append(r["id"])
+    con.close()
+    assert not missing, f"violent acts with no cultural position: {missing}"
+
+
+def test_conscience_is_relative():
+    """The same act must resolve differently for different identities."""
+    def set_culture(cul):
+        con = connect()
+        con.execute("INSERT OR REPLACE INTO identity VALUES('culture',?)", (cul,))
+        con.execute("UPDATE habituation SET count=0")
+        con.commit()
+        con.close()
+
+    con = connect()
+    saved = con.execute("SELECT value FROM identity WHERE key='culture'").fetchone()["value"]
+    saved_hab = {r["act"]: r["count"] for r in con.execute("SELECT act,count FROM habituation")}
+    con.close()
+
+    results = {}
+    for cul in ("rooted", "penal"):
+        set_culture(cul)
+        out = subprocess.run(
+            [sys.executable, os.path.join(ROOT, "src", "wandering_age", "conscience.py"),
+             "act", "kill_stranger"],
+            capture_output=True, text=True).stdout
+        line = [l for l in out.splitlines() if l.startswith("RESOLVED")][0]
+        results[cul] = int(line.split()[1])
+
+    set_culture(saved)
+    con = connect()   # restore the campaign's real history - the test must not erase it
+    for act, cnt in saved_hab.items():
+        con.execute("UPDATE habituation SET count=? WHERE act=?", (cnt, act))
+    con.commit()
+    con.close()
+    assert results["rooted"] > results["penal"] * 3, \
+        f"conscience is not sufficiently relative: {results}"
+
+
+def test_no_synthesisable_aether():
+    """The world must remain grounded: aetherite cannot be manufactured."""
+    con = connect(readonly=True)
+    r = con.execute("SELECT limits FROM materials WHERE id='aetherite'").fetchone()
+    con.close()
+    assert r and "cannot be synthesised" in r["limits"].lower()
+
+
+def test_physics_declares_no_supernatural():
+    con = connect(readonly=True)
+    r = con.execute("SELECT statement FROM physics WHERE id='no_supernatural'").fetchone()
+    con.close()
+    assert r, "the explicit no-supernatural statement is missing"
+
+
+def test_every_engineering_entry_cites_real_basis():
+    con = connect(readonly=True)
+    thin = [r["id"] for r in con.execute("SELECT id,real_basis FROM engineering")
+            if not r["real_basis"] or len(r["real_basis"]) < 15]
+    con.close()
+    assert not thin, f"engineering entries lacking a real-world basis: {thin}"
+
+
+def test_wound_severity_matches_bleed_rate():
+    con = connect(readonly=True)
+    bad = [r["id"] for r in con.execute("SELECT id,severity,blood_rate FROM wounds")
+           if r["severity"] == "catastrophic" and r["blood_rate"] < 4]
+    con.close()
+    assert not bad, f"catastrophic wounds that barely bleed: {bad}"
+
+
+def test_audit_passes():
+    r = subprocess.run([sys.executable, os.path.join(ROOT, "tools", "audit.py")],
+                       capture_output=True, text=True)
+    assert r.returncode == 0, f"audit reported errors:\n{r.stdout}"
+
+
+# ------------------------------------------------------------------ API / compatibility
+
+def _api(*args):
+    """Call the JSON API and return the parsed payload."""
+    import json
+    env = dict(os.environ)
+    env["PYTHONPATH"] = os.path.join(ROOT, "src") + os.pathsep + env.get("PYTHONPATH", "")
+    r = subprocess.run([sys.executable, "-m", "wandering_age.api", *args],
+                       capture_output=True, text=True, env=env, cwd=ROOT)
+    return json.loads(r.stdout), r.returncode
+
+
+def test_api_state_is_valid_json_and_complete():
+    d, code = _api("state")
+    assert code == 0 and d["ok"]
+    for key in ("day", "character", "vitals", "identity", "attributes", "skills",
+                "inventory", "threats", "clocks", "faction_standing"):
+        assert key in d, f"api state missing '{key}'"
+    assert "sanity_band" in d["vitals"] and d["vitals"]["sanity_band"]["name"]
+
+
+def test_api_errors_are_structured_not_tracebacks():
+    d, code = _api("roll", "--attr", "not_a_real_attribute")
+    assert code == 1
+    assert d["ok"] is False and d["error"] and d["hint"], "errors must carry a usable hint"
+
+
+def test_api_act_preview_does_not_mutate():
+    before, _ = _api("state")
+    _api("act", "--act", "kill_stranger")          # no --commit
+    after, _ = _api("state")
+    assert before["vitals"]["sanity"] == after["vitals"]["sanity"], \
+        "preview must not change state"
+
+
+def test_api_act_reports_every_identity_factor():
+    d, _ = _api("act", "--act", "kill_stranger")
+    sources = {f["source"] for f in d["factors"]}
+    for required in ("culture", "bloodline", "upbringing", "habituation"):
+        assert required in sources, f"conscience result omits '{required}'"
+
+
+def test_api_schema_matches_database():
+    d, _ = _api("schema")
+    assert d["table_count"] >= 60
+    assert "cities" in d["tables"] and d["tables"]["cities"]["rows"] >= 54
+
+
+def test_context_pack_fits_a_context_window():
+    env = dict(os.environ)
+    env["PYTHONPATH"] = os.path.join(ROOT, "src") + os.pathsep + env.get("PYTHONPATH", "")
+    r = subprocess.run([sys.executable, "-m", "wandering_age.context"],
+                       capture_output=True, text=True, env=env, cwd=ROOT)
+    assert r.returncode == 0, r.stderr
+    pack = os.path.join(ROOT, "docs", "CONTEXT_PACK.md")
+    assert os.path.exists(pack)
+    size = os.path.getsize(pack)
+    assert size < 30000, f"context pack is {size} bytes; too large to sit alongside a conversation"
+
+
+def test_cli_help_lists_every_route():
+    r = subprocess.run([sys.executable, os.path.join(ROOT, "wa")],
+                       capture_output=True, text=True, cwd=ROOT)
+    for cmd in ("status", "api", "context", "audit", "scan", "book", "save", "grow"):
+        assert cmd in r.stdout, f"CLI help does not mention '{cmd}'"
+
+
+def test_gm_protocol_document_exists():
+    p = os.path.join(ROOT, "CLAUDE.md")
+    assert os.path.exists(p), "CLAUDE.md (LLM operating instructions) is missing"
+    body = open(p, encoding="utf-8").read()
+    for topic in ("wa api state", "wa save", "conscience", "permadeath"):
+        assert topic in body, f"GM protocol does not cover '{topic}'"
+
+
+# ------------------------------------------------------------------ forge / self-extension
+
+def _forge(*args):
+    import json
+    env = dict(os.environ)
+    env["PYTHONPATH"] = os.path.join(ROOT, "src") + os.pathsep + env.get("PYTHONPATH", "")
+    r = subprocess.run([sys.executable, "-m", "wandering_age.api", "forge", *args],
+                       capture_output=True, text=True, env=env, cwd=ROOT)
+    return json.loads(r.stdout), r.returncode
+
+
+def test_forge_describes_every_table():
+    d, code = _forge("describe")
+    assert code == 0 and d["count"] >= 60
+    for t in ("cultures", "acts", "wounds", "cities"):
+        assert t in d["tables"], f"forge cannot describe '{t}'"
+
+
+def test_forge_reports_field_requirements():
+    d, _ = _forge("describe", "--table", "cultures")
+    names = {f["name"]: f for f in d["fields"]}
+    assert names["id"]["required"] and names["id"]["primary_key"]
+    assert d["writable"] is True
+
+
+def test_forge_rejects_unknown_fields():
+    d, code = _forge("define", "--table", "cultures",
+                     "--data", '{"id":"junk_test","not_a_field":"x"}')
+    assert code == 1 and "unknown field" in d["error"]
+    assert "valid fields" in d["hint"]
+
+
+def test_forge_rejects_missing_required_fields():
+    d, code = _forge("define", "--table", "cultures", "--data", '{"name":"No Id"}')
+    assert code == 1 and "missing required" in d["error"]
+
+
+def test_forge_refuses_to_write_live_character_state():
+    d, code = _forge("define", "--table", "save", "--data", '{"key":"hp","value":"999"}')
+    assert code == 1 and "live character state" in d["error"]
+
+
+def test_forge_detects_near_duplicates():
+    d, _ = _forge("similar", "--table", "cultures",
+                  "--text", "Sky-born: height is cleanliness, the ground makes animals of people")
+    assert d["matches"][0]["similarity"] > 0.4, "duplicate detection is not finding an obvious match"
+
+
+def test_forge_maintains_derived_rows():
+    """A new act must get its habituation row, or the audit breaks."""
+    import json
+    try:
+        d, code = _forge("define", "--table", "acts", "--no-snapshot",
+                         "--data", json.dumps({"id": "_probe_act", "name": "Probe",
+                                               "category": "violence", "base_weight": 5,
+                                               "description": "test fixture"}))
+        assert code == 0, d
+        assert d.get("integrity") == "clean", f"write broke integrity: {d.get('integrity_errors')}"
+        assert any("habituation" in x for x in d.get("derived_rows", [])), \
+            "acts must auto-create their habituation row"
+    finally:
+        # a fixture must never survive its test, pass or fail
+        con = connect()
+        con.execute("DELETE FROM habituation WHERE act='_probe_act'")
+        con.execute("DELETE FROM acts WHERE id='_probe_act'")
+        con.execute("DELETE FROM forge_log WHERE row_key='_probe_act'")
+        con.commit()
+        con.close()
+
+
+def test_forge_suggests_real_gaps():
+    d, _ = _forge("suggest", "--limit", "50")
+    assert "gaps" in d and isinstance(d["gaps"], list)
+    for g in d["gaps"]:
+        for key in ("priority", "kind", "subject", "why", "fix"):
+            assert key in g, f"gap entry missing '{key}'"
+
+
+def test_forge_logs_provenance():
+    d, _ = _forge("history", "--limit", "5")
+    assert "changes" in d
+    if d["changes"]:
+        for c in d["changes"]:
+            for key in ("day", "op", "table_name", "row_key"):
+                assert key in c
+
+
+def test_invented_act_resolves_relatively():
+    """An act created at runtime must go through the full conscience pipeline."""
+    import json
+    con = connect()
+    have = con.execute("SELECT COUNT(*) FROM acts WHERE id='tear_rail'").fetchone()[0]
+    con.close()
+    if not have:
+        return  # fixture not present in a freshly built world
+    env = dict(os.environ)
+    env["PYTHONPATH"] = os.path.join(ROOT, "src") + os.pathsep + env.get("PYTHONPATH", "")
+    r = subprocess.run([sys.executable, "-m", "wandering_age.api", "act", "--act", "tear_rail"],
+                       capture_output=True, text=True, env=env, cwd=ROOT)
+    d = json.loads(r.stdout)
+    assert d["ok"] and d["resolved_weight"] != d["base_weight"] or d["factors"], \
+        "a runtime-defined act is not being weighed against identity"
+
+
+# ------------------------------------------------------------------ modifiers, weapons, anatomy
+
+def test_modifier_library_is_populated_and_guided():
+    d, _ = _api("modifiers")
+    assert d["count"] >= 40, f"only {d['count']} modifiers; the library is too thin to adjudicate with"
+    for cat, mods in d["categories"].items():
+        for m in mods:
+            assert m["guidance"], f"modifier {m['id']} has no guidance on when it applies"
+            assert isinstance(m["value"], int)
+
+
+def test_resolve_itemises_every_modifier():
+    d, _ = _api("resolve", "--skill", "engineering", "--dc", "14",
+                "--mods", "improvised_tools,no_light", "--adhoc", "-2:test")
+    assert d["ok"]
+    sources = [p["source"] for p in d["breakdown"]]
+    assert any("improvised_tools" in s for s in sources)
+    assert any("no_light" in s for s in sources)
+    assert any("adhoc" in s for s in sources)
+    assert d["modifier_total"] == sum(p["value"] for p in d["breakdown"])
+
+
+def test_resolve_flags_unknown_modifiers():
+    d, _ = _api("resolve", "--skill", "stealth", "--mods", "not_a_real_modifier")
+    assert "unknown_modifiers" in d and d["unknown_modifiers"] == ["not_a_real_modifier"]
+
+
+def test_automatic_penalties_are_applied_without_being_asked():
+    """Sanity band and bleeding must reach the roll whether or not the GM remembers."""
+    con = connect()
+    san = int(con.execute("SELECT value FROM save WHERE key='sanity'").fetchone()[0])
+    con.close()
+    d, _ = _api("resolve", "--skill", "gunplay")
+    band_names = [p["source"] for p in d["breakdown"]]
+    if 30 <= san <= 49:
+        assert any("Insane" in s for s in band_names), "Insane band penalty was not applied"
+
+
+def test_weapons_have_real_timing():
+    d, _ = _api("weapons")
+    assert d["count"] >= 8
+    for w in d["weapons"]:
+        assert w["cycle_seconds"] > 0, f"{w['id']} has no cycle time"
+        assert w["effective_m"] >= 1 and w["max_m"] >= w["effective_m"]
+        if w["class"] in ("sidearm", "long", "heavy") and w["reload_seconds"] == 0:
+            assert "cell" in str(w["capacity"]), f"{w['id']} reloads instantly and is not cell-fed"
+
+
+def test_hit_distribution_tables_are_complete():
+    con = connect(readonly=True)
+    aims = [r[0] for r in con.execute("SELECT DISTINCT aim FROM hit_distribution").fetchall()]
+    for aim in aims:
+        covered = set()
+        for lo, hi in con.execute("SELECT lo,hi FROM hit_distribution WHERE aim=?", (aim,)).fetchall():
+            covered |= set(range(lo, hi + 1))
+        gaps = sorted(set(range(1, 101)) - covered)
+        assert not gaps, f"aim table '{aim}' has gaps at {gaps[:6]}"
+    con.close()
+
+
+def test_sub_locations_reference_real_anatomy_and_wounds():
+    con = connect(readonly=True)
+    orphan_parent = con.execute(
+        "SELECT id FROM sub_locations WHERE parent NOT IN (SELECT location FROM anatomy)").fetchall()
+    assert not orphan_parent, f"sub-locations with no parent region: {[r[0] for r in orphan_parent]}"
+    bad_hint = []
+    for r in con.execute("SELECT id,wound_hint FROM sub_locations").fetchall():
+        first = str(r[1]).split(" / ")[0].strip()
+        if not con.execute("SELECT 1 FROM wounds WHERE id=?", (first,)).fetchone():
+            bad_hint.append(r[0])
+    con.close()
+    assert not bad_hint, f"sub-locations pointing at undefined wounds: {bad_hint}"
+
+
+def test_shot_resolves_to_a_specific_structure():
+    # a natural 1 always fumbles, so retry rather than assert a guaranteed hit
+    for _ in range(12):
+        d, _ = _api("shoot", "--weapon", "slug_rifle", "--distance", "40",
+                    "--aim", "centre_mass", "--dc", "1")
+        if d["outcome"] in ("hit", "critical"):
+            break
+    else:
+        raise AssertionError("twelve shots at DC 1 all fumbled; the resolver is broken")
+    assert d["ok"]
+    hl = d["hit_location"]
+    assert hl["structures"] and hl["effect"], "hit location carries no anatomical detail"
+    assert "wound" in d, "a hit produced no wound"
+    assert d["timing"]["cycle_seconds"] > 0
+
+
+def test_out_of_range_is_refused():
+    d, _ = _api("shoot", "--weapon", "scattergun", "--distance", "500")
+    assert d["outcome"] == "out_of_range"
+
+
+def test_called_shot_costs_accuracy():
+    """A called shot at a small structure must be harder than an uncalled one."""
+    called, _ = _api("shoot", "--weapon", "slug_revolver", "--distance", "6", "--zone", "carotid")
+    sizes = [p["value"] for p in called["breakdown"] if "called shot" in p["source"]]
+    assert sizes and sizes[0] < 0, "called shots carry no size penalty"
+
+
+# ------------------------------------------------------------------ adaptive adjudication
+
+def test_situation_infers_modifiers_from_plain_language():
+    d, _ = _api("situation",
+                "Firing from the crawler at dusk at a man running behind waist-high crates, ash haze everywhere")
+    got = {m["modifier"] for m in d["inferred_modifiers"]}
+    for expected in ("from_vehicle", "target_running", "cover_partial", "light_dim", "ash_haze"):
+        assert expected in got, f"scene description did not yield '{expected}' (got {sorted(got)})"
+
+
+def test_inference_respects_negation():
+    """'no proper tools' must not match the positive modifier."""
+    d, _ = _api("situation", "working with no proper tools", "--skill", "engineering")
+    got = {m["modifier"] for m in d["inferred_modifiers"]}
+    assert "proper_tools" not in got, "negation was ignored"
+    assert "improvised_tools" in got
+
+
+def test_exclusive_categories_do_not_double_apply():
+    d, _ = _api("situation", "he was behind waist-high crates, mostly behind a wall, barely exposed")
+    covers = [m for m in d["inferred_modifiers"] if m["category"] == "cover"]
+    assert len(covers) == 1, f"multiple cover modifiers applied at once: {covers}"
+
+
+def test_environment_modifiers_stack():
+    d, _ = _api("situation", "at dusk in heavy ash haze")
+    env = [m for m in d["inferred_modifiers"] if m["category"] == "environment"]
+    assert len(env) >= 2, "light and haze should both apply; they are independent"
+
+
+def test_identity_effects_reach_the_roll():
+    """A trait must actually modify a check, not merely be described."""
+    d, _ = _api("resolve", "--skill", "aetherics", "--dc", "14")
+    sources = [e["source"] for e in d["identity_effects"]]
+    assert any("technomancer" in s for s in sources), \
+        f"the character's trait did not reach an aetherics roll: {sources}"
+    assert d["modifier_total"] == sum(p["value"] for p in d["breakdown"])
+
+
+def test_contextual_effects_are_dormant_until_context_applies():
+    without, _ = _api("resolve", "--skill", "aetherics")
+    with_ctx, _ = _api("resolve", "--skill", "aetherics", "--context", "exertion_round_3")
+    dormant = [x["needs_context"] for x in without.get("identity_dormant", [])]
+    assert "exertion_round_3" in dormant, "frail lungs should be dormant when not exerting"
+    live = [e["source"] for e in with_ctx["identity_effects"]]
+    assert any("exertion_round_3" in s for s in live), "declaring the context did not activate the effect"
+
+
+def test_every_cue_maps_to_a_real_modifier():
+    con = connect(readonly=True)
+    bad = con.execute("SELECT DISTINCT modifier FROM modifier_cues "
+                      "WHERE modifier NOT IN (SELECT id FROM modifiers)").fetchall()
+    con.close()
+    assert not bad, f"cues pointing at undefined modifiers: {[b[0] for b in bad]}"
+
+
+def test_every_effect_targets_something_real():
+    con = connect(readonly=True)
+    skills = {r[0] for r in con.execute("SELECT id FROM skills")}
+    attributes = {r[0] for r in con.execute("SELECT attr FROM attributes")}
+    allowed = skills | attributes | {"any", "ranged", "melee", "skill"}
+    bad = [r[0] for r in con.execute("SELECT source_id,applies_to FROM effects").fetchall()
+           if r[1] not in allowed]
+    ctx_bad = con.execute("SELECT source_id FROM effects WHERE context IS NOT NULL "
+                          "AND context NOT IN (SELECT key FROM context_rules)").fetchall()
+    con.close()
+    assert not bad, f"effects targeting unknown skills: {bad}"
+    assert not ctx_bad, f"effects with undefined contexts: {[c[0] for c in ctx_bad]}"
+
+
+def test_adhoc_rulings_are_recorded_for_promotion():
+    phrase = "test ruling for promotion coverage"
+    for _ in range(2):
+        _api("resolve", "--skill", "stealth", "--adhoc", f"-2:{phrase}", "--commit")
+    d, _ = _api("promote", "--threshold", "2")
+    found = [c for c in d["candidates"] if phrase in c["phrase"]]
+    assert found and found[0]["uses"] >= 2, "repeated ad hoc rulings are not being counted"
+    con = connect()
+    con.execute("DELETE FROM adhoc_log WHERE phrase LIKE ?", (f"%{phrase}%",))
+    con.commit()
+    con.close()
+
+
+def test_shoot_accepts_a_described_scene():
+    d, _ = _api("shoot", "--weapon", "slug_revolver", "--distance", "8",
+                "--situation", "I brace against the rail and take careful aim")
+    inferred = {m["modifier"] for m in d["inferred_from_situation"]}
+    assert "braced" in inferred and "aimed_5s" in inferred
+
+
+# ------------------------------------------------------------------ narrative and voice
+
+def test_brief_respects_its_token_budget():
+    small, _ = _api("brief", "--npc", "vell", "--budget", "700")
+    large, _ = _api("brief", "--npc", "vell", "--budget", "3000")
+    assert small["budget"]["used_tokens"] <= large["budget"]["used_tokens"]
+    assert small["budget"]["dropped_for_budget"], "a tight budget dropped nothing"
+    assert not large["budget"]["dropped_for_budget"], "a generous budget dropped something"
+
+
+def test_brief_never_drops_what_a_scene_cannot_do_without():
+    d, _ = _api("brief", "--npc", "vell", "--budget", "200")
+    for essential in ("player", "established_facts", "speaker", "open_threads"):
+        assert essential in d, f"budget trimming removed '{essential}', which is priority one"
+    dropped = {x["section"] for x in d["budget"]["dropped_for_budget"]}
+    assert not (dropped & {"player", "established_facts", "speaker"})
+
+
+def test_brief_carries_voice_not_just_facts():
+    d, _ = _api("brief", "--npc", "vell")
+    v = d["speaker"]["voice"]
+    for key in ("register", "cadence", "idiom", "never_says", "tell"):
+        assert v.get(key), f"speaker voice is missing '{key}'"
+    assert d["speaker"]["withholds"], "a speaker with nothing withheld has no scene in them"
+
+
+def test_every_npc_voice_resolves_to_a_real_voice_and_npc():
+    con = connect(readonly=True)
+    bad_voice = con.execute("SELECT npc FROM npc_voice WHERE base_voice NOT IN (SELECT id FROM voices)").fetchall()
+    bad_npc = con.execute("SELECT npc FROM npc_voice WHERE npc NOT IN (SELECT id FROM npcs)").fetchall()
+    con.close()
+    assert not bad_voice, f"npc voices pointing at undefined registers: {[b[0] for b in bad_voice]}"
+    assert not bad_npc, f"voice profiles for npcs that do not exist: {[b[0] for b in bad_npc]}"
+
+
+def test_every_culture_has_a_voice():
+    con = connect(readonly=True)
+    missing = con.execute(
+        "SELECT id FROM cultures WHERE id NOT IN (SELECT scope_id FROM voices WHERE scope='culture')"
+    ).fetchall()
+    con.close()
+    assert not missing, f"cultures that cannot speak: {[m[0] for m in missing]}"
+
+
+def test_typography_covers_the_hard_cases():
+    d, _ = _api("style")
+    ids = {c["id"] for c in d["conventions"]}
+    for needed in ("speech", "interior", "hallucination", "choices", "dice", "radio_speech"):
+        assert needed in ids, f"no typographic convention for '{needed}'"
+    for c in d["conventions"]:
+        assert c["example"], f"convention '{c['id']}' has no example"
+        assert c["latitude"], f"convention '{c['id']}' states no latitude, which makes it a cage"
+
+
+def test_hallucination_typography_is_distinct_from_speech():
+    d, _ = _api("style")
+    conv = {c["id"]: c["convention"] for c in d["conventions"]}
+    assert "italic" in conv["hallucination"].lower()
+    assert "quotation" in conv["speech"].lower()
+
+
+def test_recorded_facts_surface_in_later_briefs():
+    subject = "_test_subject"
+    fact = "A fixture fact written by the test suite."
+    _api("fact", "--scope", "npc", "--subject", subject, "--fact", fact)
+    d, _ = _api("brief", "--npc", subject, "--budget", "3000")
+    facts = [f["fact"] for f in d["established_facts"]]
+    assert fact in facts, "a recorded fact did not reach the next brief"
+    con = connect()
+    con.execute("DELETE FROM canon_facts WHERE subject=?", (subject,))
+    con.commit()
+    con.close()
+
+
+def test_threads_carry_a_next_beat():
+    d, _ = _api("threads")
+    open_threads = [t for t in d["threads"] if t["status"] == "open"]
+    assert open_threads, "no open narrative threads"
+    for t in open_threads:
+        assert t["next_beat"], f"thread '{t['id']}' has no next beat, so it cannot be picked up"
+        assert t["summary"]
+
+
+def test_lexicon_entries_state_usage_not_just_meaning():
+    con = connect(readonly=True)
+    thin = con.execute("SELECT term FROM lexicon WHERE usage IS NULL OR length(usage)<10").fetchall()
+    con.close()
+    assert not thin, f"idiom without usage guidance: {[t[0] for t in thin]}"
+
+
+def test_migrations_reproduce_a_valid_world():
+    """Runtime fixes must be backported. A world built from migrations must pass the audit."""
+    import tempfile, shutil
+    tmp = tempfile.mkdtemp(prefix="wa_migtest_")
+    try:
+        db = os.path.join(tmp, "fresh.db")
+        env = dict(os.environ, WANDERING_AGE_DB=db,
+                   PYTHONPATH=os.path.join(ROOT, "src"))
+        b = subprocess.run([sys.executable, os.path.join(ROOT, "db", "build.py")],
+                           capture_output=True, text=True, cwd=ROOT, env=env)
+        assert b.returncode == 0, f"migration chain failed: {b.stderr[-200:]}"
+        a = subprocess.run([sys.executable, os.path.join(ROOT, "tools", "audit.py")],
+                           capture_output=True, text=True, cwd=ROOT, env=env)
+        assert a.returncode == 0, (
+            "a world built from migrations fails the audit, which means a runtime fix "
+            f"was never backported:\n{a.stdout[-400:]}")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_campaign_and_fresh_build_have_the_same_tables():
+    import tempfile, shutil, sqlite3 as sq
+    tmp = tempfile.mkdtemp(prefix="wa_schema_")
+    try:
+        db = os.path.join(tmp, "fresh.db")
+        env = dict(os.environ, WANDERING_AGE_DB=db, PYTHONPATH=os.path.join(ROOT, "src"))
+        subprocess.run([sys.executable, os.path.join(ROOT, "db", "build.py")],
+                       capture_output=True, cwd=ROOT, env=env)
+        fresh = sq.connect(db)
+        fresh_tables = {r[0] for r in fresh.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")}
+        fresh.close()
+        con = connect(readonly=True)
+        live_tables = {r[0] for r in con.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")}
+        con.close()
+        # runtime-created tables are expected to be absent from a fresh build; log tables too
+        runtime_ok = {"rites", "forge_log", "forge_snapshots"}
+        missing = live_tables - fresh_tables - runtime_ok
+        assert not missing, f"tables in the campaign that no migration creates: {sorted(missing)}"
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+# ------------------------------------------------------------------ domain completeness
+
+def test_no_serious_domain_gaps():
+    r = subprocess.run([sys.executable, os.path.join(ROOT, "tools", "gaps.py")],
+                       capture_output=True, text=True, cwd=ROOT,
+                       env=dict(os.environ, PYTHONPATH=os.path.join(ROOT, "src")))
+    last = r.stdout.strip().splitlines()[-1]
+    assert "0 serious" in last, f"serious gameplay gaps remain: {last}"
+
+
+def test_survival_clocks_impose_real_penalties():
+    d, _ = _api("vitals")
+    for need in ("fatigue", "thirst", "hunger"):
+        assert need in d and d[need].get("name"), f"{need} has no level"
+    assert "worst_single_penalty" in d
+
+
+def test_time_passing_advances_needs():
+    before, _ = _api("vitals")
+    _api("elapse", "--hours", "6", "--commit")
+    after, _ = _api("vitals")
+    assert after["thirst"]["hours"] > before["thirst"]["hours"]
+    assert after["fatigue"]["hours_awake"] > before["fatigue"]["hours_awake"]
+    con = connect()
+    for k, v in (("hours_awake", before["fatigue"]["hours_awake"]),
+                 ("thirst_hours", before["thirst"]["hours"]),
+                 ("hunger_hours", before["hunger"]["hours"])):
+        con.execute("UPDATE save SET value=? WHERE key=?", (str(v), k))
+    con.commit()
+    con.close()
+
+
+def test_sleep_quality_reflects_circumstance():
+    safe, _ = _api("sleep", "--hours", "8")
+    rough, _ = _api("sleep", "--hours", "8", "--rough")
+    assert rough["quality"] < safe["quality"], "sleeping rough is not worse than sleeping safe"
+    assert rough["notes"], "poor sleep gives no reason"
+
+
+def test_outnumbering_is_modelled():
+    one_v_one, _ = _api("group", "--enemies", "1")
+    four_v_one, _ = _api("group", "--enemies", "4")
+    assert four_v_one["defence_modifier"] < one_v_one["defence_modifier"]
+    with_allies, _ = _api("group", "--enemies", "4", "--allies", "2")
+    assert with_allies["defence_modifier"] > four_v_one["defence_modifier"]
+
+
+def test_flight_has_altitude_and_maneuvers():
+    d, _ = _api("flight")
+    assert len(d["altitude_bands"]) >= 5
+    assert len(d["maneuvers"]) >= 6
+    for m in d["maneuvers"]:
+        assert m["dc"] and m["seconds"] and m["effect"]
+
+
+def test_falling_is_lethal_at_height():
+    low, _ = _api("flight", "--fall", "4")
+    high, _ = _api("flight", "--fall", "60")
+    assert "d6" in low["damage"] or low["damage"] == "none"
+    assert high["damage"] == "death", "the long drop must be final"
+
+
+def test_vehicle_systems_can_be_damaged_specifically():
+    d, _ = _api("flight")
+    systems = {v["system"] for v in d["vehicle_damage"]}
+    assert len(systems) >= 5, "an airship has no separately damageable systems"
+
+
+def test_healing_defined_for_every_wound_severity():
+    con = connect(readonly=True)
+    severities = {r[0] for r in con.execute("SELECT DISTINCT severity FROM wounds")}
+    healing = {r[0] for r in con.execute("SELECT severity FROM healing")}
+    con.close()
+    missing = severities - healing
+    assert not missing, f"wound severities with no healing timeline: {missing}"
+
+
+def test_conditions_progress_to_defined_states():
+    con = connect(readonly=True)
+    targets = {r[0] for r in con.execute("SELECT becomes FROM condition_progression")}
+    known = {r[0] for r in con.execute("SELECT id FROM conditions")} | {"healed"}
+    con.close()
+    missing = targets - known
+    assert not missing, f"conditions progress into undefined states: {missing}"
+
+
+def test_condition_stacking_is_specified():
+    con = connect(readonly=True)
+    n = con.execute("SELECT COUNT(*) FROM condition_rules").fetchone()[0]
+    floor = con.execute("SELECT rule FROM condition_rules WHERE id='floor'").fetchone()
+    con.close()
+    assert n >= 4 and floor, "no rules for how conditions combine"
+
+
+def test_cities_are_in_motion():
+    d, _ = _api("city")
+    assert d["cities_in_motion"], "no city has a course or a speed"
+    for c in d["cities_in_motion"]:
+        assert c["course"] and c["speed_kph"] is not None
+
+
+def test_a_devourer_has_districts_the_player_can_be_in():
+    d, _ = _api("city", "Cragmaw")
+    assert len(d["districts"]) >= 4, "Cragmaw has an anatomy but no places to stand"
+    tiers = {x["tier"] for x in d["districts"]}
+    assert {"jaw", "gut", "crown"} <= tiers
+    assert d["services"], "no services defined for this city class"
+
+
+def test_clans_have_strength_and_memory():
+    d, _ = _api("party")
+    assert d["clans"], "no clan state"
+    ck = [c for c in d["clans"] if c["clan"] == "cinderkin"]
+    assert ck and ck[0]["strength"] > 0 and "knows_face" in ck[0]
+
+
+def test_armour_covers_locations_that_exist():
+    con = connect(readonly=True)
+    n = con.execute("SELECT COUNT(*) FROM armour").fetchone()[0]
+    thin = con.execute("SELECT id FROM armour WHERE covers IS NULL OR length(covers)<4").fetchall()
+    con.close()
+    assert n >= 5 and not thin
+
+
+def test_medical_items_exist_for_every_treatment_verb():
+    con = connect(readonly=True)
+    items = " ".join(r[0] for r in con.execute("SELECT id FROM items"))
+    con.close()
+    for needed in ("tourniquet", "bandages", "antiseptic", "splint"):
+        assert needed in items, f"treatments reference {needed} but no such item exists"
+
+
+# ------------------------------------------------------------------ violence texture
+
+def test_every_weapon_damage_type_has_texture():
+    con = connect(readonly=True)
+    types = {r[0] for r in con.execute("SELECT DISTINCT damage_type FROM weapons")}
+    covered = {r[0] for r in con.execute("SELECT DISTINCT damage_type FROM violence_texture")}
+    con.close()
+    missing = types - covered
+    assert not missing, f"weapons whose damage cannot be narrated: {missing}"
+
+
+def test_texture_matches_the_limb_that_was_hit():
+    arm, _ = _api("texture", "--type", "ballistic", "--region", "upper_arm")
+    leg, _ = _api("texture", "--type", "ballistic", "--region", "thigh")
+    assert arm["texture"]["the_moment"] != leg["texture"]["the_moment"], \
+        "an arm hit and a leg hit produce identical prose"
+    assert "arm" in arm["texture"]["the_moment"].lower()
+
+
+def test_a_hit_returns_material_for_narrating_it():
+    for _ in range(10):
+        d, _ = _api("shoot", "--weapon", "slug_revolver", "--distance", "6",
+                    "--aim", "centre_mass", "--dc", "1")
+        if d.get("outcome") in ("hit", "critical"):
+            break
+    assert d.get("texture"), "a hit came back with no sensory material"
+    for key in ("the_moment", "their_body", "your_body", "seconds_after"):
+        assert d["texture"].get(key), f"texture missing '{key}'"
+
+
+def test_stress_responses_cover_before_during_and_after():
+    con = connect(readonly=True)
+    phases = {r[0] for r in con.execute("SELECT DISTINCT phase FROM stress_responses")}
+    con.close()
+    assert {"during", "after", "later"} <= phases, f"stress phases incomplete: {phases}"
+
+
+def test_stress_responses_carry_both_prose_and_mechanics():
+    con = connect(readonly=True)
+    thin = con.execute("SELECT id FROM stress_responses WHERE first_person IS NULL "
+                       "OR mechanical IS NULL OR length(first_person)<20").fetchall()
+    con.close()
+    assert not thin, f"stress entries missing prose or mechanics: {[t[0] for t in thin]}"
+
+
+def test_pov_craft_states_what_not_to_do():
+    d, _ = _api("pov")
+    assert len(d["craft"]) >= 8
+    for c in d["craft"]:
+        assert c["not_this"], f"craft principle '{c['id']}' says what to do but not what to avoid"
+        assert c["example"]
+
+
+def test_killing_beats_are_ordered_and_complete():
+    d, _ = _api("pov")
+    beats = d["beats"]
+    assert [b["beat"] for b in beats] == list(range(1, len(beats) + 1))
+    names = " ".join(b["name"].lower() for b in beats)
+    for needed in ("act", "body", "pause", "cost"):
+        assert needed in names, f"the killing sequence has no beat for '{needed}'"
+
+
+def test_violent_brief_carries_craft():
+    d, _ = _api("brief", "--npc", "vell", "--about", "an ambush", "--budget", "3000")
+    assert "violence_craft" in d, "a violent scene brief carries no craft guidance"
+    assert d["violence_craft"]["beats"] and d["violence_craft"]["stress"]
+
+
+# ------------------------------------------------------------------ types and world
+
+def test_taxonomy_declares_every_domain_in_use():
+    d, _ = _api("types")
+    for domain in ("settlement", "locomotion", "item", "damage", "hazard", "faction", "work"):
+        assert domain in d["domains"], f"no taxonomy for '{domain}'"
+    assert d["count"] >= 45
+
+
+def test_every_taxonomy_type_defines_itself():
+    con = connect(readonly=True)
+    thin = con.execute("SELECT domain,type_id FROM taxonomy "
+                       "WHERE definition IS NULL OR length(definition)<15").fetchall()
+    con.close()
+    assert not thin, f"types with no definition: {thin}"
+
+
+def test_fauna_are_adaptations_not_monsters():
+    d, _ = _api("fauna")
+    assert d["count"] >= 8
+    for f_ in d["fauna"]:
+        assert f_["adaptation"] and len(f_["adaptation"]) > 20, \
+            f"{f_['id']} has no stated adaptation, which makes it a monster"
+        assert f_["danger"], f"{f_['id']} has no danger rating"
+
+
+def test_trade_goods_have_price_and_legality():
+    d, _ = _api("trade")
+    assert len(d["goods"]) >= 10
+    for g in d["goods"]:
+        assert g["base_omega"] and g["legality"], f"{g['id']} is not tradeable as described"
+    for r in d["routes"]:
+        assert r["margin"] and r["risk"]
+
+
+def test_salvage_tables_cover_d100():
+    con = connect(readonly=True)
+    sources = {r[0] for r in con.execute("SELECT DISTINCT source FROM salvage_tables")}
+    for src in sources:
+        cov = set()
+        for lo, hi in con.execute("SELECT lo,hi FROM salvage_tables WHERE source=?", (src,)).fetchall():
+            cov |= set(range(lo, hi + 1))
+        gaps = sorted(set(range(1, 101)) - cov)
+        assert not gaps, f"salvage table '{src}' misses {gaps[:5]}"
+    con.close()
+
+
+def test_work_gives_something_to_do_between_crises():
+    d, _ = _api("work")
+    assert d["count"] >= 8
+    for job in d["work"]:
+        assert job["pay"] and job["risk"] and job["duration"]
+    assert len(d["crafting"]) >= 6
+
+
+def test_no_supernatural_fauna():
+    con = connect(readonly=True)
+    rows_ = con.execute("SELECT id, adaptation, behaviour FROM fauna").fetchall()
+    con.close()
+    banned = ("magic", "spirit", "undead", "curse", "psychic", "supernatural")
+    for r in rows_:
+        blob = f"{r[1]} {r[2]}".lower()
+        for b in banned:
+            assert b not in blob, f"fauna '{r[0]}' describes something supernatural"
+
+
+def test_invariants_hold():
+    r = subprocess.run([sys.executable, os.path.join(ROOT, "tools", "invariants.py"),
+                        "--runs", "25"],
+                       capture_output=True, text=True, cwd=ROOT,
+                       env=dict(os.environ, PYTHONPATH=os.path.join(ROOT, "src")))
+    assert r.returncode == 0, f"invariant violations:\n{r.stdout[-600:]}"
+
+
+# ------------------------------------------------------------------ succession and population
+
+def test_a_new_character_can_be_made():
+    d, _ = _api("create", "--origin", "gut_hand", "--name", "Test Hand")
+    assert d["ok"] and d["attributes"] and d["hp_max"] > 0
+    for at in ("strength", "agility", "endurance", "intelligence", "perception"):
+        assert 3 <= d["attributes"][at] <= 18, f"{at} out of range: {d['attributes'][at]}"
+    assert d["skills"], "an origin gave no starting skills"
+    assert d["hook"], "an origin with no hook gives a player nothing to start from"
+
+
+def test_every_origin_is_playable():
+    d, _ = _api("origins")
+    assert len(d["origins"]) >= 8
+    for o in d["origins"]:
+        assert o["starting_skills"] and o["starting_kit"] and o["hook"]
+        c, _ = _api("create", "--origin", o["id"])
+        assert c["ok"], f"origin '{o['id']}' cannot be rolled"
+
+
+def test_creation_preview_does_not_replace_the_character():
+    before, _ = _api("state")
+    _api("create", "--origin", "corsair_hand", "--name", "Not Committed")
+    after, _ = _api("state")
+    assert before["character"] == after["character"], "an uncommitted creation replaced the character"
+
+
+def test_inheritance_is_specified_for_everything_that_could_carry():
+    d, _ = _api("origins")
+    kinds = {i["id"] for i in d["inheritance"]}
+    for needed in ("faction_rep", "blood_feud", "discoveries", "canon_facts",
+                   "threads", "possessions", "ghosts"):
+        assert needed in kinds, f"succession does not say what happens to '{needed}'"
+
+
+def test_generated_people_have_a_want_and_a_secret():
+    for _ in range(6):
+        d, _ = _api("person")
+        assert d["ok"] and d["name"]
+        assert d["wants"], "a generated person wants nothing"
+        assert d["withholds"], "a generated person has no secret, so no scene"
+        assert d["tell"]
+
+
+def test_name_pools_cover_every_culture_with_a_voice():
+    con = connect(readonly=True)
+    voiced = {r[0] for r in con.execute("SELECT scope_id FROM voices WHERE scope='culture'")}
+    named = {r[0] for r in con.execute("SELECT DISTINCT culture FROM name_pools")}
+    con.close()
+    missing = voiced - named
+    assert not missing, f"cultures that can speak but have no names: {missing}"
+
+
+def test_death_propagates_without_being_asked():
+    d, _ = _api("ripple", "--event", "named character dies", "--subject", "wick")
+    assert d["rules"], "a named death triggers no propagation rule"
+    assert d["relationships_touched"], "the dead have no relationships to notify"
+
+
+def test_every_propagation_rule_states_a_delay_and_an_effect():
+    con = connect(readonly=True)
+    thin = con.execute("SELECT id FROM propagation_rules "
+                       "WHERE effect IS NULL OR delay IS NULL OR length(effect)<15").fetchall()
+    con.close()
+    assert not thin, f"propagation rules with no effect or delay: {[t[0] for t in thin]}"
+
+
+def test_relationships_point_at_known_entities():
+    con = connect(readonly=True)
+    known = {r[0] for r in con.execute("SELECT id FROM npcs")} | \
+            {r[0] for r in con.execute("SELECT id FROM factions")} | \
+            {r[0] for r in con.execute("SELECT id FROM hooks")}
+    bad = [f"{r[0]}->{r[1]}" for r in con.execute("SELECT a,b FROM relationships")
+           if r[0] not in known or r[1] not in known]
+    con.close()
+    assert not bad, f"relationships pointing at nothing: {bad}"
+
+
+def test_no_test_fixtures_survive_in_the_campaign():
+    """A fixture that outlives its test corrupts the world quietly."""
+    con = connect(readonly=True)
+    leaked = []
+    for table, col in (("acts", "id"), ("cities", "name"), ("cultures", "id"),
+                       ("npcs", "id"), ("items", "id"), ("modifiers", "id")):
+        for r in con.execute(f"SELECT {col} FROM {table} WHERE {col} LIKE '\\_%' ESCAPE '\\' "
+                             f"OR lower({col}) LIKE '%test%' OR lower({col}) LIKE '%probe%'"):
+            leaked.append(f"{table}.{r[0]}")
+    con.close()
+    assert not leaked, f"test fixtures left in the campaign: {leaked}"
+
+
+def test_dangerous_scenario_state_is_coherent_and_errors_are_json():
+    """Violence changes conscience and shock; treatment stops an actual wound."""
+    with tempfile.TemporaryDirectory() as tmp:
+        db = os.path.join(tmp, "scenario.db")
+        shutil.copy(os.path.join(ROOT, "db", "wandering_age.db"), db)
+        env = dict(os.environ, WANDERING_AGE_DB=db)
+
+        def api(*args):
+            proc = subprocess.run([sys.executable, os.path.join(ROOT, "wa"), "api", *args],
+                                  cwd=ROOT, env=env, capture_output=True, text=True)
+            return proc, json.loads(proc.stdout)
+
+        proc, bad = api("turn", "--action", "rewind", "--advance-days", "-2")
+        assert proc.returncode == 1 and bad["ok"] is False and not proc.stderr
+        proc, bad = api("sleep", "--hours", "nan", "--commit")
+        assert proc.returncode == 1 and bad["ok"] is False and "NaN" not in proc.stdout
+
+        _, before = api("state")
+        _, act = api("act", "--act", "kill_stranger", "--commit")
+        _, after = api("state")
+        assert act["axis_movements"] and after["conscience_axes"] != before["conscience_axes"]
+
+        _, wound = api("wound", "--location", "throat", "--mechanism", "blade", "--commit")
+        _, bleeding = api("turn", "--action", "blood runs", "--bleed")
+        assert bleeding["world"]["bleeding"]["blood_loss"] > wound["blood_loss"]
+        assert bleeding["world"]["bleeding"]["shock"]
+
+        con = __import__("sqlite3").connect(db)
+        con.execute("UPDATE attributes SET score=40 WHERE attr='intelligence'")
+        con.commit(); con.close()
+        treated = None
+        for _ in range(30):
+            _, treated = api("treat", "--commit", "--note", "pressure and ligature")
+            if treated.get("committed"):
+                break
+        assert treated and treated["committed"], "a skilled medic could not stabilise the wound"
+        _, stable = api("turn", "--action", "wait", "--bleed")
+        assert "bleeding" not in stable["world"], "treated wound continued bleeding"
+
+
+def test_turn_awards_uncapped_skill_experience_and_returns_llm_packet():
+    with tempfile.TemporaryDirectory() as tmp:
+        db = os.path.join(tmp, "progression.db")
+        shutil.copy(os.path.join(ROOT, "db", "wandering_age.db"), db)
+        env = dict(os.environ, WANDERING_AGE_DB=db)
+
+        def api(*args):
+            proc = subprocess.run([sys.executable, os.path.join(ROOT, "wa"), "api", *args],
+                                  cwd=ROOT, env=env, capture_output=True, text=True)
+            return proc, json.loads(proc.stdout)
+
+        con = __import__("sqlite3").connect(db)
+        before = con.execute("SELECT COUNT(*) FROM action_history").fetchone()[0]
+        con.close()
+        _, preview = api("turn", "--action", "I drive the blade under his guard",
+                         "--skill", "brawl", "--dc", "14")
+        assert preview["progression"]["committed"] is False
+        assert preview["narrative"]["perspective"] == "first_person"
+        assert preview["narrative"]["first_person"].startswith("I ")
+        con = __import__("sqlite3").connect(db)
+        assert con.execute("SELECT COUNT(*) FROM action_history").fetchone()[0] == before
+        con.close()
+
+        _, committed = api("turn", "--action", "I drive the blade under his guard",
+                           "--skill", "brawl", "--dc", "14", "--commit")
+        assert committed["progression"]["committed"]
+        assert committed["progression"]["xp_awarded"] >= 1
+        con = __import__("sqlite3").connect(db)
+        assert con.execute("SELECT COUNT(*) FROM action_history").fetchone()[0] == before + 1
+        con.execute("UPDATE skill_ranks SET rank=7 WHERE skill='brawl'")
+        con.execute("UPDATE skill_experience SET xp=? WHERE skill='brawl'", (639,))
+        con.commit(); con.close()
+        _, uncapped = api("turn", "--action", "I keep my feet and strike again",
+                         "--skill", "brawl", "--dc", "14", "--commit")
+        assert uncapped["progression"]["rank_after"] >= 8, "skill ranks stopped at a global cap"
+        _, report = api("progression", "--limit", "2")
+        assert report["unbounded"] and report["recent_actions"]
+
+
+def test_unknown_turn_skill_returns_adaptive_forge_workflow():
+    d, code = _api("turn", "--action", "I sight along the deck gun",
+                   "--skill", "deck_gunnery", "--attribute", "perception")
+    assert code == 1 and d["adaptive_expansion"]["ready_data"]["attr"] == "perception"
+    assert len(d["adaptive_expansion"]["workflow"]) == 3
+
+
+def test_map_route_travel_consumes_real_vehicle_fuel_and_supplies():
+    with tempfile.TemporaryDirectory() as tmp:
+        db = os.path.join(tmp, "travel.db")
+        shutil.copy(os.path.join(ROOT, "db", "wandering_age.db"), db)
+        env = dict(os.environ, WANDERING_AGE_DB=db)
+
+        def api(*args):
+            proc = subprocess.run([sys.executable, os.path.join(ROOT, "wa"), "api", *args],
+                                  cwd=ROOT, env=env, capture_output=True, text=True)
+            return proc.returncode, json.loads(proc.stdout)
+
+        code, world_map = api("map", "--place", "ashflats")
+        assert code == 0 and world_map["map_model"] == "moving-world route graph"
+        assert any(r["dest"] == "gutterlight" for r in world_map["routes"])
+        con = __import__("sqlite3").connect(db)
+        con.execute("INSERT OR REPLACE INTO inventory VALUES('rations_day','3','test load')")
+        con.execute("INSERT OR REPLACE INTO inventory VALUES('water_skin','3','test load')")
+        con.execute("INSERT OR REPLACE INTO inventory VALUES('rebreather_filter','3','test load')")
+        con.commit(); con.close()
+        api("rig", "--acquire", "dust_crawler", "--fuel", "40", "--commit")
+        code, journey = api("travel", "--region", "ashflats", "--origin", "ashflats",
+                            "--destination", "gutterlight", "--chart", "--commit")
+        assert code == 0 and journey["route"]["days"] == 3
+        vehicle = next(step for step in journey["steps"] if step["step"] == "vehicle")
+        assert vehicle["fuel_after"] < vehicle["fuel_before"]
+        con = __import__("sqlite3").connect(db)
+        assert con.execute("SELECT fuel FROM vehicle_state WHERE id='current'").fetchone()[0] == vehicle["fuel_after"]
+        assert float(con.execute("SELECT qty FROM inventory WHERE item='rations_day'").fetchone()[0]) == 2
+        con.close()
+
+        api("rig", "--acquire", "dust_crawler", "--fuel", "1", "--commit")
+        before_day = journey["day_after"]
+        code, refused = api("travel", "--region", "ashflats", "--commit")
+        assert code == 1 and refused["error"] == "journey cannot begin"
+        con = __import__("sqlite3").connect(db)
+        assert float(con.execute("SELECT fuel FROM vehicle_state WHERE id='current'").fetchone()[0]) == 1
+        assert int(con.execute("SELECT value FROM save WHERE key='day'").fetchone()[0]) == before_day
+        con.close()
+
+
+def test_shoot_returns_first_person_fact_packet_for_hit_or_miss():
+    for _ in range(40):
+        result, code = _api("shoot", "--weapon", "slug_revolver", "--distance", "2")
+        assert code == 0
+        packet = result["first_person"]
+        assert packet["perspective"] == "first_person" and packet["tense"] == "present"
+        if result["outcome"] in ("hit", "critical"):
+            assert result["hit_location"]["structures"]
+            assert "immutable" in packet["constraints"]
+            break
+    else:
+        raise AssertionError("forty close-range shots produced no hit")
+
+
+def test_dismemberment_requires_anatomy_energy_and_severing_mechanism():
+    from wandering_age.combat import resolve_trauma, roll_damage, trauma_observation
+
+    strength_damage = roll_damage("1d6+STR", strength_modifier=3)
+    assert strength_damage["fixed"] == 3 and strength_damage["raw"] >= 4
+
+    severed = resolve_trauma(damage_type="cleaving", parent="upper_arm", raw_damage=12,
+                             armour=1, armour_pierce=1, critical=False)
+    assert severed["dismemberment"] == "complete traumatic amputation"
+    assert severed["tissue_damage"] == 12 and "arterial bleeding" in severed["function"]
+    assert "limb separates" in trauma_observation(severed)
+
+    shot = resolve_trauma(damage_type="ballistic", parent="hand", raw_damage=12,
+                          armour=0, armour_pierce=1, critical=True)
+    assert shot["dismemberment"] is None
+    assert shot["status"] == "destructive extremity trauma"
+
+    armoured = resolve_trauma(damage_type="cleaving", parent="upper_arm", raw_damage=5,
+                              armour=8, armour_pierce=0, critical=False)
+    assert not armoured["penetrated"] and armoured["dismemberment"] is None
+    assert "stops on the armour" in trauma_observation(armoured)
+
+
+def test_resolved_hit_reports_damage_function_treatment_and_aftermath():
+    for _ in range(60):
+        result, code = _api("shoot", "--weapon", "boarding_axe", "--zone", "brachial_sub")
+        assert code == 0
+        if result["outcome"] in ("hit", "critical"):
+            assert result["damage_roll"]["rolls"]
+            assert result["trauma"]["rule"].startswith("severance requires")
+            assert "functional_effect" in result["medical_reality"]
+            assert result["aftermath"]["seconds"] and result["aftermath"]["minutes"]
+            assert "immutable" in result["first_person"]["constraints"]
+            break
+    else:
+        raise AssertionError("sixty boarding-axe attacks produced no resolved hit")
+
+
+def test_action_roll_stacks_weighted_related_skills_and_scene_modifiers():
+    result, code = _api(
+        "turn", "--action", "I repair the crawler boiler with proper tools in dim light",
+        "--skill", "engineering", "--support", "aetherics", "--dc", "14")
+    assert code == 0
+    resolution = result["resolution"]
+    support = resolution["supporting_skills"]
+    assert {item["skill"] for item in support["applied"]} == {"aetherics", "steamcraft"}
+    assert support["total"] <= support["cap"] == 4
+    inferred = {item["modifier"] for item in resolution["inferred_from_action"]}
+    assert {"proper_tools", "light_dim"} <= inferred
+    assert sum(item["value"] for item in resolution["modifier_breakdown"]) == resolution["modifier"]
+
+
+def test_modifier_stack_deduplicates_ids_and_respects_exclusive_categories():
+    result, code = _api(
+        "resolve", "--skill", "gunplay", "--mods", "aimed_2s,aimed_2s,cover_partial",
+        "--situation", "I fire from behind heavy cover", "--dc", "12")
+    assert code == 0
+    sources = [part["source"] for part in result["breakdown"]]
+    assert sources.count("aimed_2s") == 1
+    assert sources.count("cover_partial") == 1
+    assert not any(source.startswith("cover_heavy") for source in sources)
+
+
+def test_unknown_supporting_skill_is_refused_not_silently_ignored():
+    result, code = _api("resolve", "--skill", "engineering", "--support", "enginering")
+    assert code == 1 and result["error"] == "unknown supporting skill(s)"
+
+    result, code = _api("resolve", "--skill", "engineering", "--support", "engineering,brawl")
+    assert code == 0 and not result["supporting_skills"]["applied"]
+    reasons = {item["skill"]: item["reason"] for item in result["supporting_skills"]["excluded"]}
+    assert "already counted" in reasons["engineering"] and "rank zero" in reasons["brawl"]
+
+
+def test_parallel_campaign_soak_uses_isolated_real_databases():
+    proc = subprocess.run(
+        [sys.executable, os.path.join(ROOT, "tools", "campaign_soak.py"),
+         "--campaigns", "2", "--cycles", "2"],
+        cwd=ROOT, capture_output=True, text=True)
+    report = json.loads(proc.stdout)
+    assert proc.returncode == 0 and report["ok"]
+    assert report["parallel_campaigns"] == 2 and report["total_cycles"] == 4
+    assert all(item["sqlite_integrity"] == "ok" and item["audit"] == "passed"
+               for item in report["campaigns"])
+
+
+if __name__ == "__main__":
+    fns = [(n, f) for n, f in sorted(globals().items()) if n.startswith("test_")]
+    failed = 0
+    for name, fn in fns:
+        try:
+            fn()
+            print(f"  PASS  {name}")
+        except AssertionError as ex:
+            print(f"  FAIL  {name}: {ex}")
+            failed += 1
+    print(f"\n{len(fns) - failed}/{len(fns)} passed")
+    sys.exit(1 if failed else 0)

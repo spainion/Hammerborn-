@@ -1,0 +1,16 @@
+# build output - the SQL dump is the source of truth
+db/*.db
+db/*.db.bak
+*.pyc
+__pycache__/
+*.egg-info/
+.pytest_cache/
+db/snapshots/
+venv/
+.venv/
+.DS_Store
+
+# locally generated binary distributions; regenerate with `python3 wa book`
+wandering-age.zip
+book/*.pdf
+book/*.epub

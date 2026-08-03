@@ -1,0 +1,126 @@
+#!/usr/bin/env python3
+"""
+The Wandering Age - unified command line.
+
+  wa status                     character sheet, clocks, threats, faction standing
+  wa look <text>                search lore, cities, terms, NPCs, history
+  wa roll <attr> [dc]           d20 + modifier
+  wa skill <name> [dc]          skill check with rank and condition penalties
+  wa attack <zone> [skill]      called shot against an anatomical zone
+  wa act <act_id> [victim]      resolve an act against this character's conscience
+  wa wound <location> <mech>    resolve an anatomical wound
+  wa api treat [--id N]         attempt medicine; commit success to stop bleeding
+  wa api turn --action X --skill Y --dc N --commit
+                                resolve one action, first-person narration, skill XP
+  wa api progression            uncapped individual skill progress and action history
+  wa clock <action>...          real-time cost of a sequence of actions
+  wa grow <...>                 add new canon mid-session
+  wa api vitals                 fatigue, thirst and hunger with current penalties
+  wa api sleep --hours 8        sleep, quality set by circumstance
+  wa api elapse --hours 6       pass time: needs rise, wounds worsen, clocks tick
+  wa api group --enemies 4      outnumbering, allies, morale
+  wa api flight [--maneuver X]  altitude, manoeuvres, vehicle damage, the fall table
+  wa api rig                    the vehicle actually owned: fuel, damage, upgrades
+  wa api party                  companions and clan strength
+  wa api city [name]            cities in motion, districts, services
+  wa api brief --npc X          scoped, token-budgeted brief for writing one scene
+  wa api origins / create       roll a character, or a successor after a death
+  wa api roster                 who has played, and how they ended
+  wa api person                 generate a stranger with a want and a secret
+  wa api ripple --subject X     propagate a consequence outward on its own clock
+  wa api types [--domain X]     every declared category in the game
+  wa api fauna / trade / salvage / work    the world's living hazards and daily loops
+  wa api texture --type X       first-person sensory material for an act of violence
+  wa api pov                    the seven beats of a killing, and the craft rules
+  wa api aftermath              the minutes and days after
+  wa api voice --npc X          how a character speaks, and what they never say
+  wa api style [--element X]    typographic conventions
+  wa api fact / scene / threads record canon and continuity as it is invented
+  wa book                       regenerate the encyclopedia (HTML, PDF, EPUB)
+  wa audit                      integrity checks
+  wa scan                       supernatural-language and contradiction scan
+  wa invariants                 property-based bug hunting with randomized input
+  wa playtest                   play full scenarios end to end and check coherence
+  wa gaps                       domain coverage: can each area actually be played?
+  wa smoke                      exercise every command with valid and hostile input
+  wa stress                     writes, concurrency, rebuild and migration checks
+  wa save                       write the canonical SQL dump
+  wa api <cmd> [--json args]    machine interface: JSON in, JSON out (for LLMs and tools)
+  wa context [--budget N]       write a compact GM briefing pack for a context window
+
+Anything not listed here is passed through to the play console, so every
+`console.py` command remains available: city, term, lore, timeline, faction,
+npc, rules, price, market, contracts, travel, region, weather, rumor, ghosts,
+arc, xp, rest, day, hurt, heal, sanity, morality, omega, item, threat, rep,
+add-city, add-term, add-lore, add-npc, add-rule, add-hook, history.
+"""
+import os
+import sys
+import subprocess
+
+ROOT = os.path.dirname(os.path.abspath(__file__))
+SRC = os.path.join(ROOT, "src")
+sys.path.insert(0, SRC)
+
+PKG = os.path.join(SRC, "wandering_age")
+TOOLS = os.path.join(ROOT, "tools")
+
+ROUTES = {
+    "act": (os.path.join(PKG, "conscience.py"), "act"),
+    "wound": (os.path.join(PKG, "conscience.py"), "wound"),
+    "bleed": (os.path.join(PKG, "conscience.py"), "bleed"),
+    "clock": (os.path.join(PKG, "conscience.py"), "clock"),
+    "identity": (os.path.join(PKG, "conscience.py"), "identity"),
+    "tech": (os.path.join(PKG, "conscience.py"), "tech"),
+    "acts": (os.path.join(PKG, "conscience.py"), "acts"),
+    "grow": (os.path.join(PKG, "grow.py"), None),
+    "audit": (os.path.join(TOOLS, "audit.py"), None),
+    "scan": (os.path.join(TOOLS, "crossover.py"), None),
+    "smoke": (os.path.join(TOOLS, "smoke.py"), None),
+    "gaps": (os.path.join(TOOLS, "gaps.py"), None),
+    "playtest": (os.path.join(TOOLS, "playtest.py"), None),
+    "invariants": (os.path.join(TOOLS, "invariants.py"), None),
+    "stress": (os.path.join(TOOLS, "stress.py"), None),
+    "book": (os.path.join(PKG, "encyclopedia.py"), None),
+}
+
+
+def main():
+    argv = sys.argv[1:]
+    # --db anywhere on the line overrides the database for this invocation
+    if "--db" in argv:
+        i = argv.index("--db")
+        if i + 1 < len(argv):
+            os.environ["WANDERING_AGE_DB"] = os.path.abspath(os.path.expanduser(argv[i + 1]))
+            del argv[i:i + 2]
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        print(__doc__)
+        return 0
+
+    cmd = argv[0]
+
+    if cmd == "save":
+        from wandering_age.paths import dump
+        print("wrote", dump())
+        return 0
+
+    if cmd == "context":
+        env = dict(os.environ, PYTHONPATH=SRC + os.pathsep + os.environ.get("PYTHONPATH", ""))
+        return subprocess.run([sys.executable, "-m", "wandering_age.context"] + argv[1:], env=env).returncode
+
+    if cmd == "api":
+        env = dict(os.environ, PYTHONPATH=SRC + os.pathsep + os.environ.get("PYTHONPATH", ""))
+        return subprocess.run([sys.executable, "-m", "wandering_age.api"] + argv[1:], env=env).returncode
+
+    if cmd in ROUTES:
+        script, sub = ROUTES[cmd]
+        rest = argv[1:]
+        args = [sys.executable, script] + ([sub] if sub else []) + rest
+        return subprocess.run(args).returncode
+
+    # everything else goes to the play console
+    return subprocess.run([sys.executable, os.path.join(PKG, "console.py")] + argv).returncode
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

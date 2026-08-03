@@ -1,0 +1,2213 @@
+#!/usr/bin/env python3
+"""
+JSON interface to the engine.
+
+Every command returns a single JSON object on stdout and exits 0 on success or 1 on
+error. This exists so a language model, a script, or another program can drive the
+world deterministically instead of parsing prose.
+
+  python3 -m wandering_age.api state
+  python3 -m wandering_age.api roll --attr perception --dc 14
+  python3 -m wandering_age.api act --act kill_stranger --victim "a gleaner" --commit
+  python3 -m wandering_age.api turn --action "I cut the choke-valve free" --skill engineering --dc 14
+
+Errors are returned as {"ok": false, "error": "...", "hint": "..."} rather than raised,
+so a caller never has to interpret a traceback.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import random
+import re
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from wandering_age.paths import connect, DB_PATH, OMEGA  # noqa: E402
+from wandering_age.mechanics import axis_movements  # noqa: E402
+from wandering_age.progression import award_for, record_skill_use, xp_threshold  # noqa: E402
+from wandering_age.combat import roll_damage, resolve_trauma, trauma_observation  # noqa: E402
+from wandering_age.rolls import related_skill_modifiers  # noqa: E402
+
+
+def out(payload: dict, code: int = 0):
+    try:
+        print(json.dumps(payload, indent=2, ensure_ascii=False, allow_nan=False))
+        sys.stdout.flush()
+    except BrokenPipeError:
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+    raise SystemExit(code)
+
+
+def fail(msg: str, hint: str = ""):
+    out({"ok": False, "error": msg, "hint": hint}, 1)
+
+
+class JSONArgumentParser(argparse.ArgumentParser):
+    """Argument parser that preserves the API's one-JSON-object contract."""
+
+    def error(self, message: str):
+        fail(message, f"run '{self.prog} --help' for valid arguments")
+
+
+def rows(con, sql, params=()):
+    return [dict(r) for r in con.execute(sql, params)]
+
+
+def one(con, sql, params=()):
+    r = con.execute(sql, params).fetchone()
+    return dict(r) if r else None
+
+
+def save_get(con, key, default=None):
+    r = con.execute("SELECT value FROM save WHERE key=?", (key,)).fetchone()
+    return r[0] if r else default
+
+
+def save_set(con, key, value):
+    con.execute(
+        "INSERT INTO save VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        (key, str(value)),
+    )
+
+
+def band(con, kind, value):
+    return one(
+        con,
+        "SELECT name,effects FROM bands WHERE kind=? AND ? BETWEEN lo AND hi",
+        (kind, int(value)),
+    ) or {"name": "unknown", "effects": ""}
+
+
+def modifier(score: int) -> int:
+    return (score - 10) // 2
+
+
+def advance_world_days(con, days: int) -> dict:
+    """Advance the calendar and every unresolved hook through one shared path."""
+    if days < 0:
+        fail("time only runs forwards", "days must be zero or greater")
+    day = int(save_get(con, "day", 1)) + days
+    save_set(con, "day", day)
+    expired = []
+    for hook in rows(con, "SELECT * FROM hooks WHERE resolved=0 AND clock_days IS NOT NULL"):
+        elapsed = hook["elapsed"] + days
+        con.execute("UPDATE hooks SET elapsed=? WHERE id=?", (elapsed, hook["id"]))
+        if hook["clock_days"] - elapsed <= 0:
+            expired.append(hook["id"])
+    return {"day": day, "expired_clocks": expired}
+
+
+# ----------------------------------------------------------------- commands
+def cmd_state(con, a):
+    hp, hp_max = int(save_get(con, "hp", 0)), int(save_get(con, "hp_max", 1))
+    san, mor = int(save_get(con, "sanity", 50)), int(save_get(con, "morality", 50))
+    ident = {r["key"]: r["value"] for r in con.execute("SELECT * FROM identity")}
+    payload = {
+        "ok": True,
+        "day": int(save_get(con, "day", 1)),
+        "character": save_get(con, "character"),
+        "location": save_get(con, "location"),
+        "dead": hp <= 0,
+        "vitals": {
+            "hp": hp,
+            "hp_max": hp_max,
+            "blood_loss": int(save_get(con, "blood_loss", 0) or 0),
+            "sanity": san,
+            "sanity_band": band(con, "sanity", san),
+            "morality": mor,
+            "morality_band": band(con, "morality", mor),
+            "omega": int(save_get(con, "omega", 0)),
+        },
+        "identity": ident,
+        "attributes": {r["attr"]: r["score"] for r in con.execute("SELECT * FROM attributes")},
+        "modifiers": {
+            r["attr"]: modifier(r["score"]) for r in con.execute("SELECT * FROM attributes")
+        },
+        "skills": {
+            r["id"]: r["rank"]
+            for r in con.execute(
+                "SELECT s.id, COALESCE(k.rank,0) rank FROM skills s "
+                "LEFT JOIN skill_ranks k ON k.skill=s.id"
+            )
+        },
+        "conscience_axes": {r["axis"]: r["value"] for r in con.execute("SELECT * FROM conscience_axes")},
+        "inventory": rows(con, "SELECT * FROM inventory"),
+        "conditions": rows(
+            con,
+            "SELECT c.id,c.name,c.effect,c.duration FROM active_conditions ac "
+            "JOIN conditions c ON c.id=ac.condition",
+        ),
+        "open_wounds": rows(
+            con,
+            "SELECT aw.id, aw.wound, aw.location, w.blood_rate, w.severity, w.untreated "
+            "FROM active_wounds aw JOIN wounds w ON w.id=aw.wound WHERE aw.treated=0",
+        ),
+        "threats": rows(con, "SELECT * FROM threats"),
+        "clocks": rows(
+            con,
+            "SELECT id, hook, clock_days, elapsed, clock_days-elapsed AS days_left "
+            "FROM hooks WHERE resolved=0 AND clock_days IS NOT NULL",
+        ),
+        "faction_standing": {
+            r["id"]: r["player_rep"] for r in con.execute("SELECT id,player_rep FROM factions")
+        },
+        "arc": rows(con, "SELECT act,beat,status FROM arc_beats WHERE status IN ('active','pending') LIMIT 6"),
+        "ghosts": rows(con, "SELECT id,intensity,manifestation FROM ghosts"),
+    }
+    if one(con, "SELECT 1 FROM sqlite_master WHERE type='table' AND name='skill_experience'"):
+        payload["skill_progress"] = {
+            r["skill"]: {"rank": r["rank"], "xp": r["xp"],
+                         "next_rank_xp": xp_threshold(r["rank"]),
+                         "attempts": r["attempts"], "successes": r["successes"],
+                         "failures": r["failures"], "last_action": r["last_action"]}
+            for r in con.execute(
+                "SELECT se.*,COALESCE(sr.rank,0) rank FROM skill_experience se "
+                "LEFT JOIN skill_ranks sr ON sr.skill=se.skill ORDER BY se.skill"
+            )
+        }
+    out(payload)
+
+
+def _first_person_packet(con, action: str, resolution: dict | None, progression=None) -> dict:
+    """Build a model-neutral narrative handoff entirely from resolved facts."""
+    text = (action or "I hold still").strip().rstrip(".")
+    first = text if text.lower().startswith("i ") else f"I {text[:1].lower() + text[1:]}"
+    outcome = (resolution or {}).get("outcome")
+    endings = {"critical": "It happens cleanly, faster than thought.",
+               "success": "It works. I have the next second to live with it.",
+               "failure": "It does not work. The lost second is already gone.",
+               "fumble": "It goes wrong in my hands."}
+    violent = any(word in text.lower() for word in
+                  ("fight", "fire", "shoot", "stab", "strike", "kill", "blade", "gun", "wound", "hit"))
+    stress = (one(con, "SELECT first_person FROM stress_responses WHERE id='tunnel_vision'")
+              if violent else None)
+    return {"perspective": "first_person", "tense": "present", "player_action": action,
+            "first_person": f"{first}. {endings.get(outcome, 'I wait for what follows.')}",
+            "perceived_fact": stress["first_person"] if stress else None,
+            "mechanical_outcome": outcome, "experience": progression,
+            "instruction": ("Continue in first-person present. Flat, exact, physical. Use one "
+                            "bodily detail, never an external view, and never alter the roll."),
+            "adapter": "This packet works with any LLM directly; no provider configuration is required."}
+
+
+def cmd_roll(con, a):
+    attr = one(con, "SELECT * FROM attributes WHERE attr LIKE ?", (f"{a.attr}%",))
+    if not attr:
+        fail(f"no attribute matching '{a.attr}'",
+             "valid: " + ", ".join(r["attr"] for r in con.execute("SELECT attr FROM attributes")))
+    mod = modifier(attr["score"])
+    die = random.randint(1, 20)
+    total = die + mod
+    res = {
+        "ok": True, "attribute": attr["attr"], "score": attr["score"], "modifier": mod,
+        "die": die, "total": total,
+    }
+    if a.dc is not None:
+        res["dc"] = a.dc
+        res["outcome"] = ("critical" if die == 20 else "fumble" if die == 1
+                          else "success" if total >= a.dc else "failure")
+    out(res)
+
+
+def cmd_skill(con, a):
+    sk = one(
+        con,
+        "SELECT s.*, COALESCE(k.rank,0) rank FROM skills s "
+        "LEFT JOIN skill_ranks k ON k.skill=s.id WHERE s.id LIKE ?",
+        (f"%{a.skill}%",),
+    )
+    if not sk:
+        fail(f"no skill matching '{a.skill}'",
+             "valid: " + ", ".join(r["id"] for r in con.execute("SELECT id FROM skills")))
+    attr = one(con, "SELECT * FROM attributes WHERE attr=?", (sk["attr"],))
+    mod = modifier(attr["score"]) + sk["rank"]
+    penalties = []
+    for c in con.execute(
+        "SELECT c.name,c.effect FROM active_conditions ac JOIN conditions c ON c.id=ac.condition"
+    ):
+        if "-2 to all" in c["effect"] or "-2 everything" in c["effect"]:
+            penalties.append({"source": c["name"], "value": -2})
+    pen = sum(p["value"] for p in penalties)
+    die = random.randint(1, 20)
+    total = die + mod + pen
+    res = {
+        "ok": True, "skill": sk["id"], "attribute": sk["attr"], "rank": sk["rank"],
+        "modifier": mod, "penalties": penalties, "die": die, "total": total,
+        "example_dcs": sk["example_dcs"],
+    }
+    if a.dc is not None:
+        res["dc"] = a.dc
+        res["outcome"] = ("critical" if die == 20 else "fumble" if die == 1
+                          else "success" if total >= a.dc else "failure")
+    out(res)
+
+
+def cmd_attack(con, a):
+    z = one(con, "SELECT * FROM hit_zones WHERE zone LIKE ?", (f"%{a.zone}%",))
+    if not z:
+        fail(f"no hit zone matching '{a.zone}'",
+             "valid: " + ", ".join(r["zone"] for r in con.execute("SELECT zone FROM hit_zones")))
+    sk = one(
+        con,
+        "SELECT s.attr, COALESCE(k.rank,0) rank FROM skills s "
+        "LEFT JOIN skill_ranks k ON k.skill=s.id WHERE s.id=?",
+        (a.skill,),
+    )
+    if not sk:
+        fail(f"unknown combat skill '{a.skill}'",
+             "valid: " + ", ".join(r["id"] for r in con.execute("SELECT id FROM skills")))
+    attr = one(con, "SELECT * FROM attributes WHERE attr=?", (sk["attr"],))
+    mod = modifier(attr["score"]) + sk["rank"]
+    san = int(save_get(con, "sanity", 50))
+    sb = band(con, "sanity", san)["name"]
+    sanity_penalty = -4 if (sb == "Insane" and a.skill == "gunplay") else 0
+    die = random.randint(1, 20)
+    total = die + mod + sanity_penalty
+    hit = die == 20 or (die != 1 and total >= z["dc"])
+    res = {
+        "ok": True, "zone": z["zone"], "region": z["region"], "dc": z["dc"],
+        "die": die, "modifier": mod, "sanity_penalty": sanity_penalty,
+        "sanity_band": sb, "total": total,
+        "outcome": "critical" if die == 20 else "fumble" if die == 1 else ("hit" if hit else "miss"),
+    }
+    if hit:
+        res["damage_multiplier"] = z["dmg_mult"]
+        res["effect"] = z["effect"]
+        if z["condition"]:
+            res["inflicts"] = one(con, "SELECT * FROM conditions WHERE id=?", (z["condition"],))
+    out(res)
+
+
+def cmd_act(con, a):
+    act = one(con, "SELECT * FROM acts WHERE id=?", (a.act,))
+    if not act:
+        fail(f"unknown act '{a.act}'",
+             "list: " + ", ".join(r["id"] for r in con.execute("SELECT id FROM acts")))
+    ident = {r["key"]: r["value"] for r in con.execute("SELECT * FROM identity")}
+    base = act["base_weight"]
+    mult, factors = 1.0, []
+    for stype in ("culture", "bloodline", "upbringing", "formative"):
+        sid = ident.get(stype)
+        if not sid:
+            continue
+        w = one(
+            con,
+            "SELECT multiplier,note FROM conscience_weights "
+            "WHERE source_type=? AND source_id=? AND act=?",
+            (stype, sid, a.act),
+        )
+        m = w["multiplier"] if w else 1.0
+        mult *= m
+        factors.append({"source": stype, "id": sid, "multiplier": m,
+                        "teaching": w["note"] if w else "no specific teaching"})
+    hab = one(con, "SELECT * FROM habituation WHERE act=?", (a.act,)) or {"count": 0}
+    n = hab["count"]
+    hab_mult = 1.0 if n == 0 else max(0.35, 1.0 - 0.14 * math.log(n + 1, 1.6))
+    mult *= hab_mult
+    factors.append({"source": "habituation", "id": f"{n} prior", "multiplier": round(hab_mult, 3),
+                    "teaching": "each repetition lands lighter, which is the danger"})
+    first = act["category"] == "violence" and n == 0
+    if first:
+        mult *= 1.6
+        factors.append({"source": "first_time", "id": "never before", "multiplier": 1.6,
+                        "teaching": "nothing prepares anyone for the first one"})
+    resolved = round(base * mult)
+
+    san = int(save_get(con, "sanity", 50))
+    delta = -round(resolved * 0.55) if base > 0 else round(abs(resolved) * 0.35)
+    new_san = max(0, min(100, san + delta))
+    axes = {r["axis"]: r["value"] for r in con.execute("SELECT axis,value FROM conscience_axes")}
+    movements = axis_movements(act["category"], resolved, axes)
+
+    res = {
+        "ok": True, "act": act["id"], "name": act["name"], "category": act["category"],
+        "victim": a.victim, "base_weight": base, "multiplier": round(mult, 3),
+        "resolved_weight": resolved, "factors": factors, "first_time": first,
+        "sanity": {"before": san, "after": new_san, "delta": delta,
+                   "band_before": band(con, "sanity", san)["name"],
+                   "band_after": band(con, "sanity", new_san)["name"]},
+        "committed": bool(a.commit),
+        "axis_movements": movements,
+    }
+    if a.commit:
+        for movement in movements:
+            con.execute("UPDATE conscience_axes SET value=? WHERE axis=?",
+                        (movement["after"], movement["axis"]))
+        save_set(con, "sanity", new_san)
+        con.execute("UPDATE habituation SET count=count+1, current_mult=? WHERE act=?",
+                    (hab_mult, a.act))
+        day = int(save_get(con, "day", 1))
+        con.execute(
+            "INSERT INTO conscience_log(day,act,victim,base,modified,reasoning) VALUES(?,?,?,?,?,?)",
+            (day, a.act, a.victim or "", base, resolved,
+             json.dumps({k: ident.get(k) for k in ("culture", "bloodline", "upbringing", "formative")})),
+        )
+        con.execute("INSERT INTO log(day,entry) VALUES(?,?)",
+                    (day, f"act {a.act} ({a.victim or 'unnamed'}) weight {resolved:+d}"))
+        con.commit()
+    out(res)
+
+
+def cmd_wound(con, a):
+    an = one(con, "SELECT * FROM anatomy WHERE location LIKE ?", (f"%{a.location}%",))
+    if not an:
+        fail(f"unknown location '{a.location}'",
+             "valid: " + ", ".join(r["location"] for r in con.execute("SELECT location FROM anatomy")))
+    cands = rows(con,
+                 "SELECT * FROM wounds WHERE location=? AND (mechanism LIKE ? OR mechanism='any')",
+                 (an["location"], f"%{a.mechanism}%"))
+    if not cands:
+        valid = [r["mechanism"] for r in con.execute(
+            "SELECT DISTINCT mechanism FROM wounds WHERE location=? ORDER BY mechanism", (an["location"],)
+        )]
+        fail(f"no {a.mechanism!r} wound for {an['location']}", "valid mechanisms: " + ", ".join(valid))
+    w = random.choice(cands)
+    res = {"ok": True, "anatomy": an, "wound": w, "committed": bool(a.commit)}
+    if a.commit:
+        con.execute("INSERT INTO active_wounds(wound,location,day_taken) VALUES(?,?,?)",
+                    (w["id"], an["location"], int(save_get(con, "day", 1))))
+        bl = int(save_get(con, "blood_loss", 0) or 0) + w["blood_rate"]
+        save_set(con, "blood_loss", bl)
+        con.commit()
+        res["blood_loss"] = bl
+        res["shock"] = one(con, "SELECT * FROM shock_states WHERE ? BETWEEN lo AND hi", (bl,))
+    out(res)
+
+
+def cmd_treat(con, a):
+    """Attempt real first aid on an active wound; successful treatment stops bleeding."""
+    select = ("SELECT aw.id active_id,aw.wound,aw.location,aw.day_taken,aw.treated,aw.note,"
+              "w.severity,w.blood_rate,w.treatment,w.untreated FROM active_wounds aw "
+              "JOIN wounds w ON w.id=aw.wound ")
+    if a.id is not None:
+        active = one(con, select + "WHERE aw.id=? AND aw.treated=0", (a.id,))
+    else:
+        active = one(con, select + "WHERE aw.treated=0 ORDER BY w.blood_rate DESC,aw.id LIMIT 1")
+    if not active:
+        fail("no matching untreated wound", "use 'wa api state' to list active wounds")
+    match = re.search(r"\bDC\s*(\d+)\b", active["treatment"] or "", re.IGNORECASE)
+    dc = int(match.group(1)) if match else 11
+    sk = one(con, "SELECT s.attr,COALESCE(k.rank,0) rank FROM skills s "
+                  "LEFT JOIN skill_ranks k ON k.skill=s.id WHERE s.id='medicine'")
+    attr = one(con, "SELECT score FROM attributes WHERE attr=?", (sk["attr"],))
+    mod = modifier(attr["score"]) + sk["rank"]
+    die = random.randint(1, 20)
+    total = die + mod
+    success = die == 20 or (die != 1 and total >= dc)
+    result = {"ok": True, "active_wound_id": active["active_id"], "wound": active["wound"],
+              "location": active["location"], "treatment": active["treatment"],
+              "die": die, "modifier": mod, "total": total, "dc": dc,
+              "outcome": "critical" if die == 20 else "fumble" if die == 1 else
+                         "success" if success else "failure",
+              "committed": bool(a.commit and success)}
+    if a.commit and success:
+        con.execute("UPDATE active_wounds SET treated=1,note=? WHERE id=?",
+                    (a.note or "stabilised with medicine", active["active_id"]))
+        con.execute("INSERT INTO log(day,entry) VALUES(?,?)",
+                    (int(save_get(con, "day", 1)), f"treated {active['wound']} at {active['location']}"))
+        con.commit()
+    out(result)
+
+
+def cmd_clock(con, a):
+    seq, total = [], 0.0
+    for name in a.actions:
+        r = one(con, "SELECT * FROM action_costs WHERE action LIKE ?", (f"%{name}%",))
+        if r:
+            seq.append(r)
+            total += r["seconds"]
+        else:
+            seq.append({"action": name, "seconds": None, "note": "unknown; GM must price it"})
+    out({"ok": True, "sequence": seq, "total_seconds": round(total, 1),
+         "opponent_closes_metres": round(total * 1.4, 1),
+         "opponent_snap_shots": int(total // 1.0),
+         "opponent_aimed_shots": int(total // 2.5)})
+
+
+def cmd_turn(con, a):
+    """Resolve, narrate and optionally persist one player action end to end."""
+    if a.advance_days < 0:
+        fail("time only runs forwards", "--advance-days must be zero or greater")
+    result = {"ok": True, "action": a.action, "committed": bool(a.commit),
+              "resolution": None, "world": {}}
+    progression = None
+    if a.skill:
+        sk = one(con,
+                 "SELECT s.*, COALESCE(k.rank,0) rank FROM skills s "
+                 "LEFT JOIN skill_ranks k ON k.skill=s.id WHERE s.id LIKE ?",
+                 (f"%{a.skill}%",))
+        if not sk:
+            similar = rows(con, "SELECT id,attr,description FROM skills WHERE id LIKE ? LIMIT 5",
+                           (f"%{a.skill}%",))
+            attr = a.attribute or "agility"
+            out({"ok": False, "error": f"no skill matching '{a.skill}'", "similar": similar,
+                 "adaptive_expansion": {
+                     "workflow": ["forge describe --table skills",
+                                  "forge similar --table skills --text ...",
+                                  "forge define --table skills --data ... --why ..."],
+                     "ready_data": {"id": re.sub(r"[^a-z0-9]+", "_", a.skill.lower()).strip("_"),
+                                    "name": a.skill.strip().title(), "attr": attr,
+                                    "description": a.action,
+                                    "example_dcs": "DC 8 routine; DC 11 pressured; DC 14 dangerous"},
+                     "note": "Define canon once through Forge; its rank and XP rows are automatic."
+                 }}, 1)
+        attr = one(con, "SELECT * FROM attributes WHERE attr=?", (sk["attr"],))
+        mod = modifier(attr["score"]) + sk["rank"]
+        support = related_skill_modifiers(con, primary=sk["id"], action=a.action,
+                                          requested=a.support)
+        if support["unknown"]:
+            fail("unknown supporting skill(s)", ", ".join(support["unknown"]))
+        mod += support["total"]
+        inferred, _all_matches = _infer_modifiers(con, a.action)
+        mod += sum(item["value"] for item in inferred)
+        declared = [item.strip() for item in a.context.split(",") if item.strip()]
+        action_class = "melee" if sk["id"] == "brawl" else "ranged" if sk["id"] == "gunplay" else "any"
+        identity, identity_dormant = _identity_effects(con, sk["id"], action_class, declared)
+        mod += sum(item["value"] for item in identity)
+        auto = _automatic_mods(con, sk["id"])
+        mod += sum(x["value"] for x in auto)
+        die = random.randint(1, 20)
+        total = die + mod
+        dc = a.dc if a.dc is not None else 11
+        outcome = ("critical" if die == 20 else "fumble" if die == 1
+                   else "success" if total >= dc else "failure")
+        result["resolution"] = {"skill": sk["id"], "die": die, "modifier": mod,
+                                "automatic_penalties": auto, "total": total, "dc": dc,
+                                "margin": total - dc, "outcome": outcome}
+        result["resolution"]["supporting_skills"] = support
+        result["resolution"]["inferred_from_action"] = inferred
+        result["resolution"]["identity_effects"] = identity
+        if identity_dormant:
+            result["resolution"]["identity_dormant"] = identity_dormant
+        result["resolution"]["modifier_breakdown"] = (
+            [{"source": f"{sk['attr']} {attr['score']}", "value": modifier(attr["score"])},
+             {"source": f"{sk['id']} rank", "value": sk["rank"]}]
+            + support["applied"]
+            + [{"source": f"{item['modifier']} (action)", "value": item["value"],
+                "guidance": item["guidance"]} for item in inferred]
+            + [{"source": item["source"], "value": item["value"], "guidance": item["note"]}
+               for item in identity]
+            + auto)
+        projected = award_for(outcome, dc, mod)
+        progression = {"committed": False, "projected_xp": projected, "skill": sk["id"]}
+        if a.commit:
+            progression = record_skill_use(
+                con, skill=sk["id"], action=a.action, dc=dc, die=die, total=total,
+                outcome=outcome, modifier=mod, day=int(save_get(con, "day", 1)))
+            progression["committed"] = True
+            con.commit()
+        result["progression"] = progression
+    if a.advance_days:
+        if a.commit:
+            result["world"].update(advance_world_days(con, a.advance_days))
+            con.commit()
+        else:
+            result["world"]["preview_days"] = a.advance_days
+    if a.bleed:
+        open_w = rows(con, "SELECT w.blood_rate FROM active_wounds aw JOIN wounds w ON w.id=aw.wound "
+                           "WHERE aw.treated=0")
+        loss = sum(r["blood_rate"] for r in open_w)
+        if loss:
+            hp = max(0, int(save_get(con, "hp", 0)) - loss)
+            blood_loss = int(save_get(con, "blood_loss", 0) or 0) + loss
+            if a.commit:
+                save_set(con, "hp", hp); save_set(con, "blood_loss", blood_loss); con.commit()
+            result["world"]["bleeding"] = {
+                "hp_lost": loss, "hp_now": hp, "blood_loss": blood_loss,
+                "shock": one(con, "SELECT * FROM shock_states WHERE ? BETWEEN lo AND hi", (blood_loss,)),
+                "dead": hp <= 0, "committed": bool(a.commit)}
+    san = int(save_get(con, "sanity", 50))
+    result["state"] = {"hp": int(save_get(con, "hp", 0)),
+                       "hp_max": int(save_get(con, "hp_max", 1)), "sanity": san,
+                       "sanity_band": band(con, "sanity", san)["name"],
+                       "day": int(save_get(con, "day", 1))}
+    result["narrative"] = _first_person_packet(con, a.action, result["resolution"], progression)
+    out(result)
+
+
+def cmd_progression(con, a):
+    detail = rows(con, "SELECT se.*,sr.rank FROM skill_experience se "
+                       "JOIN skill_ranks sr ON sr.skill=se.skill ORDER BY sr.rank DESC,se.skill")
+    for item in detail:
+        item["next_rank_xp"] = xp_threshold(item["rank"])
+    history = rows(con, "SELECT * FROM action_history ORDER BY id DESC LIMIT ?", (a.limit,))
+    out({"ok": True, "unbounded": True, "skills": detail, "recent_actions": history,
+         "rule": "Every committed consequential action trains its individual skill; ranks have no cap."})
+
+
+def cmd_lookup(con, a):
+    """Search every lore table. The retrieval call an LLM makes before narrating."""
+    t = f"%{a.query}%"
+    res = {
+        "ok": True, "query": a.query,
+        "terms": rows(con, "SELECT * FROM terms WHERE term LIKE ? OR definition LIKE ? LIMIT 8", (t, t)),
+        "cities": rows(con, "SELECT * FROM cities WHERE name LIKE ? OR note LIKE ? LIMIT 8", (t, t)),
+        "lore": rows(con, "SELECT * FROM lore WHERE title LIKE ? OR body LIKE ? LIMIT 4", (t, t)),
+        "materials": rows(con, "SELECT * FROM materials WHERE name LIKE ? OR properties LIKE ? LIMIT 4", (t, t)),
+        "engineering": rows(con, "SELECT * FROM engineering WHERE system LIKE ? OR principle LIKE ? LIMIT 4", (t, t)),
+        "tech": rows(con, "SELECT * FROM faction_tech WHERE name LIKE ? OR effect LIKE ? LIMIT 5", (t, t)),
+        "npcs": rows(con, "SELECT * FROM npcs WHERE name LIKE ? OR note LIKE ? LIMIT 5", (t, t)),
+        "history": rows(con, "SELECT * FROM timeline WHERE event LIKE ? OR detail LIKE ? LIMIT 5", (t, t)),
+    }
+    res["total_hits"] = sum(len(v) for k, v in res.items() if isinstance(v, list))
+    out(res)
+
+
+def cmd_schema(con, a):
+    tables = {}
+    for (name,) in con.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
+    ):
+        cols = [r[1] for r in con.execute(f"PRAGMA table_info({name})")]
+        count = con.execute(f"SELECT COUNT(*) FROM {name}").fetchone()[0]
+        tables[name] = {"columns": cols, "rows": count}
+    out({"ok": True, "database": DB_PATH, "table_count": len(tables), "tables": tables})
+
+
+# ----------------------------------------------------------------- survival and time
+
+def _level(con, table, value, where="1=1", params=()):
+    return one(con, f"SELECT * FROM {table} WHERE ? BETWEEN lo AND hi AND {where}",
+               (int(value),) + tuple(params))
+
+
+def _survival_penalties(con):
+    levels = (
+        _level(con, "fatigue_levels", float(save_get(con, "hours_awake", 0) or 0)),
+        _level(con, "need_levels", float(save_get(con, "thirst_hours", 0) or 0), "need='thirst'"),
+        _level(con, "need_levels", float(save_get(con, "hunger_hours", 0) or 0), "need='hunger'"),
+    )
+    penalties = []
+    for level in levels:
+        match = re.search(r"-(\d+)", (level or {}).get("effect", ""))
+        if match:
+            penalties.append({"source": level["name"], "value": -int(match.group(1))})
+    return penalties, min((penalty["value"] for penalty in penalties), default=0)
+
+
+def cmd_vitals(con, a):
+    """Fatigue, thirst and hunger, with the penalties they currently impose."""
+    awake = float(save_get(con, "hours_awake", 0) or 0)
+    thirst = float(save_get(con, "thirst_hours", 0) or 0)
+    hunger = float(save_get(con, "hunger_hours", 0) or 0)
+    fat = _level(con, "fatigue_levels", awake)
+    thi = _level(con, "need_levels", thirst, "need='thirst'")
+    hun = _level(con, "need_levels", hunger, "need='hunger'")
+    pen, worst = _survival_penalties(con)
+    out({"ok": True,
+         "fatigue": {"hours_awake": awake, **({k: fat[k] for k in ("name", "effect", "recovery")} if fat else {})},
+         "thirst": {"hours": thirst, **({k: thi[k] for k in ("name", "effect")} if thi else {})},
+         "hunger": {"hours": hunger, **({k: hun[k] for k in ("name", "effect")} if hun else {})},
+         "penalties": pen,
+         "worst_single_penalty": worst,
+         "note": "survival penalties do not stack; the worst applies"})
+
+
+def cmd_sleep(con, a):
+    """Sleep, with the quality the circumstances allow."""
+    if not math.isfinite(a.hours) or a.hours <= 0:
+        fail("sleep needs a positive number of hours", "--hours 8")
+    hours = min(a.hours, 24)
+    safe = not a.rough
+    bedroll = bool(one(con, "SELECT 1 FROM inventory WHERE item LIKE '%bedroll%'"))
+    quality = 1.0
+    notes = []
+    if not safe:
+        quality *= 0.6; notes.append("broken sleep: watch-keeping or exposure")
+    if not bedroll:
+        quality *= 0.7; notes.append("no bedroll: recovery halved on hard ground")
+    san = int(save_get(con, "sanity", 50))
+    if san < 50:
+        quality *= 0.7; notes.append("nightmares: the sleep is not restful")
+
+    cleared = min(float(save_get(con, "hours_awake", 0) or 0), hours * 2 * quality)
+    awake_now = max(0.0, float(save_get(con, "hours_awake", 0) or 0) - cleared)
+    hp = int(save_get(con, "hp", 0)); hp_max = int(save_get(con, "hp_max", 1))
+    heal = int(round(hours / 8 * quality)) if hours >= 4 else 0
+    open_w = con.execute("SELECT COUNT(*) FROM active_wounds WHERE treated=0").fetchone()[0]
+    if open_w:
+        heal = 0; notes.append("an untreated wound prevents any recovery")
+    san_gain = 2 if (hours >= 6 and safe) else 0
+
+    res = {"ok": True, "hours": hours, "quality": round(quality, 2), "notes": notes,
+           "fatigue_cleared_hours": round(cleared, 1),
+           "hp": {"before": hp, "gain": heal, "after": min(hp_max, hp + heal)},
+           "sanity_gain": san_gain, "committed": bool(a.commit)}
+    if a.commit:
+        save_set(con, "hours_awake", awake_now)
+        save_set(con, "hp", min(hp_max, hp + heal))
+        save_set(con, "sanity", min(100, san + san_gain))
+        save_set(con, "thirst_hours", float(save_get(con, "thirst_hours", 0) or 0) + hours)
+        save_set(con, "hunger_hours", float(save_get(con, "hunger_hours", 0) or 0) + hours)
+        con.execute("INSERT INTO log(day,entry) VALUES(?,?)",
+                    (int(save_get(con, "day", 1)), f"slept {hours}h (quality {quality:.2f})"))
+        con.commit()
+        res["now"] = {"hours_awake": awake_now, "sanity": min(100, san + san_gain)}
+    out(res)
+
+
+def cmd_elapse(con, a):
+    """Pass time. Clocks tick, needs rise, wounds worsen. The engine's honest bookkeeping."""
+    if not math.isfinite(a.hours) or a.hours <= 0:
+        fail("time only runs forwards", "--hours 6")
+    hours = min(a.hours, 720)
+    events = []
+    if int(save_get(con, "hp", 1)) <= 0:
+        out({"ok": True, "hours_passed": 0, "dead": True, "events": [],
+             "note": ("The character is at zero hit points. Nothing further progresses. "
+                      "Either they were stabilised in the moment, or this is a death and "
+                      "permadeath applies."),
+             "next": "wa api state to confirm, or record the death and forge a new character"})
+    for key, per in (("hours_awake", 1), ("thirst_hours", 1), ("hunger_hours", 1)):
+        save_set(con, key, float(save_get(con, key, 0) or 0) + hours * per)
+    whole_days = int(hours // 24)
+    remainder_after = hours % 24
+    current_day = int(save_get(con, "day", 1))
+    if a.commit:
+        advanced = advance_world_days(con, whole_days)
+        day = advanced["day"]
+    else:
+        advanced = {"day": current_day + whole_days, "expired_clocks": []}
+        day = advanced["day"]
+    # condition progression
+    for r in con.execute("SELECT ac.condition, ac.day_applied FROM active_conditions ac"):
+        elapsed = day - (r["day_applied"] or day)
+        step = one(con, "SELECT * FROM condition_progression WHERE condition=? AND day_offset<=? "
+                        "ORDER BY day_offset DESC LIMIT 1", (r["condition"], elapsed))
+        if step and step["becomes"] != r["condition"]:
+            if step["becomes"] == "healed":
+                if a.commit:
+                    con.execute("DELETE FROM active_conditions WHERE condition=?", (r["condition"],))
+                events.append({"condition": r["condition"], "becomes": "healed", "note": step["note"]})
+            else:
+                if a.commit:
+                    con.execute("DELETE FROM active_conditions WHERE condition=?", (r["condition"],))
+                    con.execute("INSERT OR REPLACE INTO active_conditions VALUES(?,?,?)",
+                                (step["becomes"], day, f"progressed from {r['condition']}"))
+                events.append({"condition": r["condition"], "becomes": step["becomes"],
+                               "note": step["note"]})
+    # consequences that have come due
+    for pc in con.execute("SELECT * FROM pending_consequences WHERE resolved=0 AND due_day<=?",
+                          (day,)).fetchall():
+        events.append({"consequence": pc["kind"], "about": pc["source"],
+                       "detail": pc["detail"], "due_day": pc["due_day"]})
+        if a.commit:
+            con.execute("UPDATE pending_consequences SET resolved=1 WHERE id=?", (pc["id"],))
+
+    # bleeding
+    bleed = con.execute("SELECT COALESCE(SUM(w.blood_rate),0) FROM active_wounds aw "
+                        "JOIN wounds w ON w.id=aw.wound WHERE aw.treated=0").fetchone()[0]
+    if bleed:
+        loss = int(bleed * max(1, hours // 4))
+        events.append({"condition": "untreated bleeding", "hp_lost": loss})
+        if a.commit:
+            save_set(con, "hp", max(0, int(save_get(con, "hp", 0)) - loss))
+    if a.commit:
+        con.commit()
+    v, _ = None, None
+    out({"ok": True, "hours_passed": hours, "events": events, "committed": bool(a.commit),
+         "calendar": {"day": day, "hour_remainder": remainder_after,
+                      "days_advanced": whole_days, "expired_clocks": advanced["expired_clocks"]},
+         "hours_awake": save_get(con, "hours_awake"),
+         "thirst_hours": save_get(con, "thirst_hours"),
+         "hunger_hours": save_get(con, "hunger_hours"),
+         "next": "call vitals to see the penalties this now imposes"})
+
+
+# ----------------------------------------------------------------- groups and flight
+
+def cmd_group(con, a):
+    """Resolve the arithmetic of a fight with more than two people in it."""
+    if a.enemies < 0 or a.allies < 0:
+        fail("combatant counts cannot be negative", "--enemies 4 --allies 1")
+    enemies, allies = min(a.enemies, 200), min(a.allies, 200)
+    mods, notes = [], []
+    if enemies >= 3:
+        v = -4 - max(0, enemies - 3)
+        mods.append({"source": f"outnumbered {enemies}:1", "value": v})
+        notes.append(one(con, "SELECT note FROM group_rules WHERE id='outnumbered_3'")["note"])
+    elif enemies == 2:
+        mods.append({"source": "outnumbered 2:1", "value": -2})
+    if allies:
+        mods.append({"source": f"{allies} ally/allies engaged", "value": min(3, allies)})
+    total = sum(m["value"] for m in mods)
+    mor = _level(con, "morale", a.morale) if a.morale is not None else None
+    res = {"ok": True, "enemies": enemies, "allies": allies,
+           "defence_modifier": total, "components": mods, "notes": notes,
+           "rules": rows(con, "SELECT id,situation,effect FROM group_rules")}
+    if mor:
+        res["enemy_morale"] = dict(mor)
+        res["breaks_at"] = f"a third of {enemies} lost, or the leader down"
+    out(res)
+
+
+def cmd_flight(con, a):
+    if a.maneuver:
+        m = one(con, "SELECT * FROM air_maneuvers WHERE id LIKE ? OR name LIKE ?",
+                (f"%{a.maneuver}%", f"%{a.maneuver}%"))
+        if not m:
+            fail(f"no manoeuvre matching '{a.maneuver}'",
+                 "list: " + ", ".join(r["id"] for r in con.execute("SELECT id FROM air_maneuvers")))
+        res = {"ok": True, "maneuver": dict(m)}
+        if a.speed is not None and a.speed < m["min_speed"]:
+            res["refused"] = f"needs speed class {m['min_speed']}; this rig is {a.speed}"
+            out(res)
+        die = random.randint(1, 20)
+        sk = one(con, "SELECT s.attr, COALESCE(k.rank,0) rank FROM skills s "
+                      "LEFT JOIN skill_ranks k ON k.skill=s.id WHERE s.id='piloting'")
+        attr = one(con, "SELECT score FROM attributes WHERE attr=?", (sk["attr"],))
+        mod = modifier(attr["score"]) + sk["rank"]
+        total = die + mod
+        res.update({"die": die, "modifier": mod, "total": total, "dc": m["dc"],
+                    "outcome": "success" if total >= m["dc"] else "failure",
+                    "result": m["effect"] if total >= m["dc"] else m["failure"],
+                    "seconds": m["seconds"]})
+        out(res)
+    if a.fall is not None:
+        if a.fall < 0:
+            fail("a fall cannot be negative", "give the height in metres, e.g. --fall 12")
+        r = one(con, "SELECT * FROM fall_damage WHERE ? BETWEEN lo_m AND hi_m", (a.fall,))
+        if not r:
+            r = one(con, "SELECT * FROM fall_damage ORDER BY lo_m DESC LIMIT 1")
+        out({"ok": True, "fall_metres": a.fall, "damage": r["damage"], "effect": r["effect"]})
+    out({"ok": True,
+         "altitude_bands": rows(con, "SELECT * FROM altitude_bands"),
+         "maneuvers": rows(con, "SELECT id,name,dc,seconds,min_speed,effect FROM air_maneuvers"),
+         "vehicle_damage": rows(con, "SELECT * FROM vehicle_damage WHERE realm='air'"),
+         "fall_table": rows(con, "SELECT * FROM fall_damage")})
+
+
+def cmd_rig(con, a):
+    """The vehicle actually owned: fuel, water, damage, crew."""
+    if a.acquire:
+        if a.fuel is not None and (not math.isfinite(a.fuel) or a.fuel < 0):
+            fail("fuel cannot be negative or non-finite", "--fuel is a non-negative amount")
+        tmpl = one(con, "SELECT * FROM vehicles WHERE id LIKE ?", (f"%{a.acquire}%",))
+        if not tmpl:
+            fail(f"no vehicle template '{a.acquire}'",
+                 "list: " + ", ".join(r["id"] for r in con.execute("SELECT id FROM vehicles")))
+        hp = int(str(tmpl["hp"]).split("/")[0] or 10)
+        proposed = {"id": "current", "template": tmpl["id"],
+                    "name": a.name or tmpl["id"].replace("_", " "), "hp": hp,
+                    "hp_max": hp, "fuel": a.fuel if a.fuel is not None else 4.0,
+                    "water": 4.0, "cargo_used": 0, "crew": "", "damage": "", "notes": ""}
+        if not a.commit:
+            out({"ok": True, "committed": False, "proposed_rig": proposed,
+                 "template": tmpl,
+                 "note": "preview only; pass --commit to acquire and persist this vehicle"})
+        con.execute("INSERT OR REPLACE INTO vehicle_state VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                    tuple(proposed[key] for key in ("id", "template", "name", "hp", "hp_max",
+                                                    "fuel", "water", "cargo_used", "crew",
+                                                    "damage", "notes")))
+        con.commit()
+    st = one(con, "SELECT * FROM vehicle_state WHERE id='current'")
+    if not st:
+        out({"ok": True, "rig": None,
+             "note": "no vehicle. acquire one with: wa api rig --acquire dust_crawler --name 'the Kestrel'"})
+    tmpl = one(con, "SELECT * FROM vehicles WHERE id=?", (st["template"],))
+    burn = one(con, "SELECT * FROM fuel_burn WHERE realm=? AND speed_class=?",
+               (tmpl["realm"] if tmpl else "ground", tmpl["speed"] if tmpl else 2))
+    out({"ok": True, "rig": dict(st), "template": dict(tmpl) if tmpl else None,
+         "burn_rate": dict(burn) if burn else None,
+         "damage_systems": rows(con, "SELECT * FROM vehicle_damage WHERE realm=?",
+                                (tmpl["realm"] if tmpl else "ground",)),
+         "upgrades_available": rows(con, "SELECT * FROM vehicle_upgrades WHERE applies_to IN (?,'any')",
+                                    (tmpl["realm"] if tmpl else "ground",))})
+
+
+def cmd_party(con, a):
+    if a.add:
+        for name in ("hp", "morale", "loyalty"):
+            value = getattr(a, name)
+            if value is not None and value < 0:
+                fail(f"{name} cannot be negative", f"--{name} must be zero or greater")
+        hp = 12 if a.hp is None else a.hp
+        morale = 12 if a.morale is None else a.morale
+        loyalty = 10 if a.loyalty is None else a.loyalty
+        con.execute("INSERT OR REPLACE INTO party VALUES(?,?,?,?,?,?,?,?,?,?)",
+                    (a.add.lower().replace(" ", "_"), a.add, a.role or "companion",
+                     hp, hp, morale, loyalty,
+                     a.skills or "", a.wants or "", "with you"))
+        con.commit()
+    out({"ok": True, "party": rows(con, "SELECT * FROM party"),
+         "clans": rows(con, "SELECT * FROM clan_state"),
+         "note": "companions have their own morale and loyalty; both move with what you do"})
+
+
+def cmd_city(con, a):
+    name = a.city
+    st = one(con, "SELECT * FROM city_state WHERE city LIKE ?", (f"%{name}%",)) if name else None
+    city = one(con, "SELECT * FROM cities WHERE name LIKE ?", (f"%{name}%",)) if name else None
+    if not (st or city):
+        out({"ok": True, "cities_in_motion": rows(con, "SELECT * FROM city_state"),
+             "note": "name a city for its districts and services"})
+    cls = city["class"] if city else None
+    out({"ok": True,
+         "city": dict(city) if city else None,
+         "state": dict(st) if st else None,
+         "districts": rows(con, "SELECT * FROM districts WHERE city LIKE ?", (f"%{name}%",)),
+         "services": rows(con, "SELECT * FROM city_services WHERE city_class=?", (cls,)) if cls else [],
+         "faction_context": (one(con, "SELECT * FROM factions WHERE id=?", (city["faction"],))
+                             if city and city["faction"] else None),
+         "regional_cultures": (rows(con, "SELECT * FROM cultures WHERE region LIKE ?",
+                                     (f"%{st['region']}%",)) if st else []),
+         "type_context": rows(con, "SELECT class,COUNT(*) count,GROUP_CONCAT(DISTINCT family) families "
+                                      "FROM cities WHERE class=? GROUP BY class", (cls,)) if cls else []})
+
+
+def cmd_map(con, a):
+    """Return the traversable world graph rather than inventing fixed coordinates."""
+    routes = rows(con, "SELECT * FROM routes ORDER BY origin,dest")
+    if a.place:
+        key = a.place.lower()
+        routes = [route for route in routes if key in route["origin"].lower()
+                  or key in route["dest"].lower()]
+    out({"ok": True, "map_model": "moving-world route graph",
+         "regions": rows(con, "SELECT * FROM regions ORDER BY id"),
+         "routes": routes,
+         "moving_cities": rows(con, "SELECT cs.*,c.family,c.class,c.faction,c.standing "
+                                 "FROM city_state cs LEFT JOIN cities c ON lower(c.name)=lower(cs.city) "
+                                 "ORDER BY cs.city"),
+         "city_types": rows(con, "SELECT family,class,COUNT(*) count FROM cities "
+                                  "GROUP BY family,class ORDER BY family,class"),
+         "cultures": rows(con, "SELECT id,name,region,creed,killing_norm,forbidden FROM cultures ORDER BY id"),
+         "note": ("Cities move, so routes and current region/course are canonical; fixed map "
+                  "coordinates would become false state.")})
+
+
+# ----------------------------------------------------------------- cover, travel, discovery
+
+def cmd_cover(con, a):
+    """Cover is a position: taken, held, degraded, and lost."""
+    if a.hit is not None and a.hit <= 0:
+        fail("cover damage must be positive", "--hit is the damage absorbed by cover")
+    if a.take:
+        ct = one(con, "SELECT * FROM cover_types WHERE id LIKE ? OR name LIKE ?",
+                 (f"%{a.take}%", f"%{a.take}%"))
+        if not ct:
+            fail(f"no cover type matching '{a.take}'",
+                 "list: " + ", ".join(r["id"] for r in con.execute("SELECT id FROM cover_types")))
+        con.execute("INSERT OR REPLACE INTO cover_state VALUES('player',?,?,?,?)",
+                    (ct["id"], ct["name"], ct["integrity"], a.note or ""))
+        save_set(con, "cover", ct["id"])
+        con.commit()
+    if a.leave:
+        con.execute("DELETE FROM cover_state WHERE who='player'")
+        save_set(con, "cover", "none")
+        con.commit()
+    if a.hit is not None:
+        st = one(con, "SELECT * FROM cover_state WHERE who='player'")
+        if not st:
+            fail("no cover currently held", "take cover first: wa api cover --take partial_iron")
+        ct = one(con, "SELECT * FROM cover_types WHERE id=?", (st["cover"],))
+        left = max(0, st["integrity"] - a.hit)
+        con.execute("UPDATE cover_state SET integrity=? WHERE who='player'", (left,))
+        if left == 0:
+            con.execute("DELETE FROM cover_state WHERE who='player'")
+            save_set(con, "cover", "none")
+        con.commit()
+        out({"ok": True, "cover": ct["name"], "integrity_before": st["integrity"],
+             "integrity_now": left, "degrades": ct["degrades"],
+             "failed": left == 0,
+             "note": "the cover is gone; you are in the open" if left == 0 else ct["note"]})
+    st = one(con, "SELECT * FROM cover_state WHERE who='player'")
+    if not st:
+        out({"ok": True, "cover": "none", "modifier": 0,
+             "available": rows(con, "SELECT id,name,modifier,stops,integrity FROM cover_types"),
+             "note": "in the open"})
+    ct = one(con, "SELECT * FROM cover_types WHERE id=?", (st["cover"],))
+    out({"ok": True, "cover": ct["name"], "type": ct["id"], "modifier": ct["modifier"],
+         "stops": ct["stops"], "integrity": st["integrity"], "of": ct["integrity"],
+         "degrades": ct["degrades"], "note": ct["note"]})
+
+
+def cmd_travel(con, a):
+    """One day of a journey, resolved through the full procedure."""
+    steps, log = rows(con, "SELECT * FROM travel_steps ORDER BY step"), []
+    region = a.region or "ashflats"
+    region_row = one(con, "SELECT * FROM regions WHERE id=? OR name LIKE ?",
+                     (region, f"%{region}%"))
+    if not region_row:
+        fail(f"unknown travel region '{region}'",
+             "valid: " + ", ".join(r["id"] for r in con.execute("SELECT id FROM regions")))
+    region = region_row["id"]
+    route = None
+    if a.origin or a.destination:
+        if not (a.origin and a.destination):
+            fail("route travel needs both --origin and --destination")
+        route = one(con, "SELECT * FROM routes WHERE lower(origin)=lower(?) AND lower(dest)=lower(?)",
+                    (a.origin, a.destination))
+        if not route:
+            route = one(con, "SELECT * FROM routes WHERE lower(origin)=lower(?) AND lower(dest)=lower(?)",
+                        (a.destination, a.origin))
+        if not route:
+            fail(f"no charted route from '{a.origin}' to '{a.destination}'",
+                 "inspect the route graph with: wa api map")
+    day = int(save_get(con, "day", 1))
+    lost_already = bool(one(con, "SELECT 1 FROM active_conditions WHERE condition='lost'"))
+
+    # 1 weather
+    wr = random.randint(1, 20)
+    weather = one(con, "SELECT * FROM weather WHERE ? BETWEEN d20_lo AND d20_hi", (wr,))
+    log.append({"step": "weather", "roll": wr, "result": weather["name"], "effect": weather["effect"]})
+
+    # 2 navigation
+    sk = one(con, "SELECT s.attr, COALESCE(k.rank,0) rank FROM skills s "
+                  "LEFT JOIN skill_ranks k ON k.skill=s.id WHERE s.id='navigation'")
+    attr = one(con, "SELECT score FROM attributes WHERE attr=?", (sk["attr"],))
+    nav_mod = modifier(attr["score"]) + sk["rank"]
+    chart_mod = 3 if a.chart else -3
+    weather_pen = -2 if wr >= 14 else 0
+    lost_pen = -2 if lost_already else 0
+    dc = 9 if a.chart else (13 if not a.uncharted else 17)
+    die = random.randint(1, 20)
+    nav_total = die + nav_mod + chart_mod + weather_pen + lost_pen
+    nav_ok = die != 1 and nav_total >= dc
+    log.append({"step": "navigation", "die": die, "modifier": nav_mod + chart_mod + weather_pen + lost_pen,
+                "total": nav_total, "dc": dc, "outcome": "success" if nav_ok else "failure",
+                "consequence": None if nav_ok else "lost: a day added, and the clocks keep running"})
+
+    # 3 supplies
+    supplies = {}
+    for item, per_day in (("rations_day", 1), ("water_skin", 0.5), ("rebreather_filter", 0.5)):
+        have = one(con, "SELECT qty FROM inventory WHERE item LIKE ?", (f"%{item}%",))
+        try:
+            quantity = float(have["qty"]) if have else 0.0
+        except (TypeError, ValueError):
+            quantity = 0.0
+        supplies[item] = {"carried": quantity,
+                          "consumed_today": per_day,
+                          "remaining": max(0.0, quantity - per_day),
+                          "shortfall": quantity < per_day}
+    log.append({"step": "supplies", "detail": supplies,
+                "consequence": "need clocks advance for anything missing"})
+
+    # 4 vehicle
+    rig = one(con, "SELECT * FROM vehicle_state WHERE id='current'")
+    vehicle_block = None
+    if rig:
+        tmpl = one(con, "SELECT * FROM vehicles WHERE id=?", (rig["template"],))
+        burn = one(con, "SELECT * FROM fuel_burn WHERE realm=? AND speed_class=?",
+                   (tmpl["realm"], tmpl["speed"]))
+        travel_hours = 16.0
+        burn_per_hour = (float(re.search(r"[-+]?\d*\.?\d+", str(burn["per_hour"])).group())
+                         if burn and re.search(r"[-+]?\d*\.?\d+", str(burn["per_hour"])) else 0.0)
+        fuel_needed = round(burn_per_hour * travel_hours, 2)
+        route_speed_ok = not route or int(tmpl["speed"]) >= int(route["min_speed"])
+        log.append({"step": "vehicle", "rig": rig["name"], "template": tmpl["id"],
+                    "fuel_before": rig["fuel"], "fuel_required": fuel_needed,
+                    "fuel_after": max(0.0, float(rig["fuel"]) - fuel_needed),
+                    "fuel_shortfall": float(rig["fuel"]) < fuel_needed,
+                    "route_speed_ok": route_speed_ok,
+                    "terrain": burn["terrain_mod"] if burn else None})
+        if float(rig["fuel"]) < fuel_needed:
+            vehicle_block = (f"{rig['name']} needs {fuel_needed} fuel for the travel day; "
+                             f"only {rig['fuel']} remains")
+        elif not route_speed_ok:
+            vehicle_block = (f"the route requires speed class {route['min_speed']}; "
+                             f"{rig['name']} is class {tmpl['speed']}")
+    else:
+        log.append({"step": "vehicle", "detail": "on foot", "consequence": "travel is slower and costs more"})
+
+    # 5 encounter
+    er = random.randint(1, 20)
+    enc = one(con, "SELECT result FROM encounters WHERE tbl=? AND ? BETWEEN lo AND hi", (region, er))
+    log.append({"step": "encounter", "roll": er,
+                "result": enc["result"] if enc else "nothing today"})
+
+    # 6 rest
+    log.append({"step": "rest", "detail": "press on or camp",
+                "consequence": "pressing on adds hours awake and forfeits recovery"})
+
+    res = {"ok": True, "region": region, "region_detail": region_row,
+           "route": route, "day": day, "steps": log,
+           "day_cost": 2 if not nav_ok else 1,
+           "committed": bool(a.commit)}
+    if vehicle_block:
+        res["blocked"] = vehicle_block
+        res["committed"] = False
+        if a.commit:
+            fail("journey cannot begin", vehicle_block)
+    if a.commit:
+        advanced = advance_world_days(con, 2 if not nav_ok else 1)
+        res["day_after"] = advanced["day"]
+        res["expired_clocks"] = advanced["expired_clocks"]
+        for k in ("hours_awake", "thirst_hours", "hunger_hours"):
+            save_set(con, k, float(save_get(con, k, 0) or 0) + 16)
+        for item, detail in supplies.items():
+            if detail["carried"]:
+                con.execute("UPDATE inventory SET qty=? WHERE item LIKE ?",
+                            (str(detail["remaining"]), f"%{item}%"))
+        if rig and burn:
+            con.execute("UPDATE vehicle_state SET fuel=? WHERE id='current'",
+                        (max(0.0, float(rig["fuel"]) - fuel_needed),))
+        if not nav_ok and not lost_already:
+            con.execute("INSERT OR REPLACE INTO active_conditions VALUES('lost',?,?)",
+                        (day, "navigation failed on the road"))
+        if nav_ok and lost_already:
+            con.execute("DELETE FROM active_conditions WHERE condition='lost'")
+            res["recovered"] = "position fixed; no longer lost"
+        con.execute("INSERT INTO log(day,entry) VALUES(?,?)",
+                    (day, f"travelled in {region}"
+                          f"{f' from {a.origin} to {a.destination}' if route else ''}: {weather['name']}, "
+                          f"{'navigated' if nav_ok else 'LOST'}, {enc['result'] if enc else 'no encounter'}"))
+        con.commit()
+    out(res)
+
+
+def cmd_discover(con, a):
+    if a.place:
+        exists = one(con, "SELECT name FROM cities WHERE name LIKE ?", (f"%{a.place}%",)) or \
+                 one(con, "SELECT id FROM regions WHERE id LIKE ?", (f"%{a.place}%",))
+        if not exists:
+            fail(f"no such place '{a.place}'", "check: wa api lookup " + str(a.place))
+        name = exists[0]
+        con.execute("INSERT OR REPLACE INTO discoveries VALUES(?,?,?,?)",
+                    (name, int(save_get(con, "day", 1)), a.how or "reached it", a.note or ""))
+        con.commit()
+    found = rows(con, "SELECT * FROM discoveries ORDER BY day_found")
+    known = {f["place"] for f in found}
+    unknown = [r["name"] for r in con.execute("SELECT name FROM cities") if r["name"] not in known]
+    out({"ok": True, "found": found, "found_count": len(found),
+         "unfound_count": len(unknown), "unfound_sample": unknown[:8],
+         "note": "a place not on this list is one the player has never seen"})
+
+
+# ----------------------------------------------------------------- succession and population
+
+def cmd_origins(con, a):
+    out({"ok": True, "origins": rows(con, "SELECT * FROM origins"),
+         "inheritance": rows(con, "SELECT * FROM inheritance"),
+         "note": "wa api create --origin <id> --name '<name>' rolls the character"})
+
+
+def cmd_create(con, a):
+    """Roll a new character. Used at the start, and after a death."""
+    o = one(con, "SELECT * FROM origins WHERE id LIKE ? OR name LIKE ?",
+            (f"%{a.origin}%", f"%{a.origin}%")) if a.origin else None
+    if not o:
+        fail(f"no origin '{a.origin}'" if a.origin else "an origin is required",
+             "list: " + ", ".join(r["id"] for r in con.execute("SELECT id FROM origins")))
+
+    # 3d6 drop nothing, then the origin's own emphasis
+    attrs = {}
+    for at in ("strength", "agility", "endurance", "intelligence", "perception"):
+        attrs[at] = sum(sorted(random.randint(1, 6) for _ in range(4))[1:])
+    for at in ("mechanical_prowess", "steam_mastery", "aetheric_affinity"):
+        attrs[at] = sum(sorted(random.randint(1, 6) for _ in range(4))[1:])
+    hp_max = 20 + (attrs["endurance"] - 10)
+
+    skills = {}
+    for part in (o["starting_skills"] or "").split(","):
+        part = part.strip()
+        if not part:
+            continue
+        name, _, rank = part.rpartition(" ")
+        if name:
+            skills[name.strip()] = int(rank)
+
+    prev = one(con, "SELECT * FROM characters WHERE status='active'")
+    if a.successor and not prev:
+        # the outgoing character predates the roster; register them so they can be succeeded
+        ident_prev = {r["key"]: r["value"] for r in con.execute("SELECT * FROM identity")}
+        con.execute("""INSERT INTO characters(name,culture,bloodline,upbringing,formative,
+                       trait,started_day,status) VALUES(?,?,?,?,?,?,1,'active')""",
+                    (save_get(con, "character") or ident_prev.get("name") or "the first",
+                     ident_prev.get("culture"), ident_prev.get("bloodline"),
+                     ident_prev.get("upbringing"), ident_prev.get("formative"), ""))
+        con.commit()
+        prev = one(con, "SELECT * FROM characters WHERE status='active'")
+    inherited = {}
+    if a.successor and prev:
+        for r in con.execute("SELECT id,player_rep FROM factions"):
+            new_rep = int(r["player_rep"] / 2)
+            inherited.setdefault("faction_rep", {})[r["id"]] = new_rep
+        inherited["discoveries"] = con.execute("SELECT COUNT(*) FROM discoveries").fetchone()[0]
+        inherited["canon_facts"] = con.execute("SELECT COUNT(*) FROM canon_facts").fetchone()[0]
+        inherited["threads"] = [r["id"] for r in con.execute(
+            "SELECT id FROM narrative_threads WHERE status='open'")]
+
+    result = {"ok": True, "origin": dict(o), "name": a.name or o["name"],
+              "attributes": attrs, "modifiers": {k: modifier(v) for k, v in attrs.items()},
+              "hp_max": hp_max, "skills": skills,
+              "kit": o["starting_kit"], "omega": o["starting_omega"],
+              "hook": o["hook"], "successor": bool(a.successor),
+              "inherits": inherited or None,
+              "committed": bool(a.commit)}
+
+    if a.commit:
+        day = int(save_get(con, "day", 1))
+        if prev:
+            con.execute("UPDATE characters SET status='dead', ended_day=?, fate=?, epitaph=? "
+                        "WHERE id=?", (day, a.fate or "unrecorded", a.epitaph or "", prev["id"]))
+            # loc must be a place reference; the prose goes in loc_detail
+            where = save_get(con, "location", "") or ""
+            place = one(con, "SELECT id FROM regions WHERE ? LIKE '%' || name || '%' "
+                             "OR ? LIKE '%' || id || '%' LIMIT 1", (where, where))
+            if not place:
+                place = one(con, "SELECT lower(replace(name,' ','_')) id FROM cities "
+                                 "WHERE ? LIKE '%' || name || '%' LIMIT 1", (where,))
+            con.execute("""INSERT OR REPLACE INTO npcs(id,name,status,loc,loc_detail,
+                           disposition,ghost,note) VALUES(?,?,'dead',?,?,'-',0,?)""",
+                        (f"late_{prev['id']}", prev["name"],
+                         place["id"] if place else "ashflats", where,
+                         (a.epitaph or "A previous character. What they did is still on the record.")))
+        con.execute("""INSERT INTO characters(name,culture,bloodline,upbringing,formative,trait,
+                       started_day,status) VALUES(?,?,?,?,?,?,?,'active')""",
+                    (a.name or o["name"], o["culture"], o["bloodline"], o["upbringing"],
+                     "none", "", day))
+        for k, v in (("culture", o["culture"]), ("bloodline", o["bloodline"]),
+                     ("upbringing", o["upbringing"]), ("formative", "none"),
+                     ("name", a.name or o["name"])):
+            con.execute("INSERT OR REPLACE INTO identity VALUES(?,?)", (k, v))
+        con.execute("DELETE FROM attributes")
+        con.executemany("INSERT INTO attributes VALUES(?,?)", list(attrs.items()))
+        con.execute("UPDATE skill_ranks SET rank=0")
+        if one(con, "SELECT 1 FROM sqlite_master WHERE type='table' AND name='skill_experience'"):
+            con.execute("UPDATE skill_experience SET xp=0,attempts=0,successes=0,failures=0,"
+                        "criticals=0,fumbles=0,last_action='',last_day=NULL")
+            con.execute("DELETE FROM action_history")
+        for sk, rk in skills.items():
+            con.execute("UPDATE skill_ranks SET rank=? WHERE skill LIKE ?", (rk, f"%{sk}%"))
+        for k, v in (("character", a.name or o["name"]), ("hp", hp_max), ("hp_max", hp_max),
+                     ("sanity", 100), ("morality", 50), ("omega", o["starting_omega"]),
+                     ("blood_loss", 0), ("hours_awake", 8), ("thirst_hours", 4),
+                     ("hunger_hours", 6)):
+            save_set(con, k, v)
+        con.execute("DELETE FROM active_wounds")
+        con.execute("DELETE FROM active_conditions")
+        con.execute("UPDATE habituation SET count=0, current_mult=1.0")
+        con.execute("UPDATE conscience_axes SET value=50")
+        con.execute("DELETE FROM ghosts")
+        con.execute("DELETE FROM inventory")
+        for item in (o["starting_kit"] or "").split(","):
+            item = item.strip()
+            if item:
+                con.execute("INSERT OR REPLACE INTO inventory VALUES(?,?,?)", (item, "1", ""))
+        if a.successor:
+            con.execute("UPDATE factions SET player_rep = player_rep / 2")
+            con.execute("UPDATE narrative_threads SET weight = MAX(1, weight - 1) WHERE status='open'")
+        else:
+            con.execute("UPDATE factions SET player_rep = 0")
+        con.execute("INSERT INTO log(day,entry) VALUES(?,?)",
+                    (day, f"new character: {a.name or o['name']} ({o['id']})"
+                          f"{' as successor' if a.successor else ''}"))
+        con.commit()
+        result["now_active"] = a.name or o["name"]
+    out(result)
+
+
+def cmd_roster(con, a):
+    out({"ok": True,
+         "characters": rows(con, "SELECT * FROM characters ORDER BY id"),
+         "note": "the dead stay in the world; their kills and debts remain on the record"})
+
+
+def cmd_person(con, a):
+    """Generate an NPC nobody has written down yet."""
+    culture = a.culture or random.choice(
+        [r["culture"] for r in con.execute("SELECT DISTINCT culture FROM name_pools")])
+    name = one(con, "SELECT name FROM name_pools WHERE culture=? ORDER BY RANDOM() LIMIT 1",
+               (culture,))
+    if not name:
+        fail(f"no names for culture '{culture}'",
+             "cultures: " + ", ".join(sorted({r["culture"] for r in
+                                              con.execute("SELECT culture FROM name_pools")})))
+    def seed(cat):
+        r = one(con, "SELECT seed FROM npc_seeds WHERE category=? ORDER BY RANDOM() LIMIT 1", (cat,))
+        return r["seed"] if r else None
+    voice = one(con, "SELECT * FROM voices WHERE scope='culture' AND scope_id=?", (culture,))
+    workrow = one(con, "SELECT * FROM work ORDER BY RANDOM() LIMIT 1")
+    out({"ok": True,
+         "name": name["name"], "culture": culture,
+         "does": workrow["name"] if workrow else "unclear",
+         "wants": seed("wants"), "withholds": seed("withholds"),
+         "tell": seed("tells"), "trouble": seed("trouble"),
+         "voice": {k: voice[k] for k in ("register", "cadence", "idiom", "oaths",
+                                         "address", "never_says")} if voice else None,
+         "instruction": ("Play them from the wants and the withholds. Record them with "
+                         "wa api forge define --table npcs if they matter.")})
+
+
+def cmd_ripple(con, a):
+    """Propagate a consequence outward, so the world reacts without being reminded."""
+    day = int(save_get(con, "day", 1))
+    rules = rows(con, "SELECT * FROM propagation_rules WHERE trigger LIKE ?", (f"%{a.event}%",)) \
+        if a.event else rows(con, "SELECT * FROM propagation_rules")
+    queued = []
+    if a.subject and a.commit:
+        for r in rules:
+            delay = 3
+            for tok in str(r["delay"]).split():
+                if tok.isdigit():
+                    delay = int(tok)
+                    break
+            con.execute("""INSERT INTO pending_consequences(due_day,source,kind,detail)
+                           VALUES(?,?,?,?)""",
+                        (day + delay, a.subject, r["id"], r["effect"]))
+            queued.append({"rule": r["id"], "due_day": day + delay, "effect": r["effect"]})
+        con.commit()
+    kin = rows(con, "SELECT * FROM relationships WHERE a LIKE ? OR b LIKE ?",
+               (f"%{a.subject}%", f"%{a.subject}%")) if a.subject else []
+    out({"ok": True, "event": a.event, "subject": a.subject,
+         "rules": rules, "relationships_touched": kin,
+         "queued": queued,
+         "pending": rows(con, "SELECT * FROM pending_consequences WHERE resolved=0 ORDER BY due_day"),
+         "note": "pending consequences come due on their day; check them when time passes"})
+
+
+# ----------------------------------------------------------------- types, trade, salvage
+
+def cmd_types(con, a):
+    """Every declared category in the game, so nothing is a bare string."""
+    if a.domain:
+        rows_ = rows(con, "SELECT * FROM taxonomy WHERE domain LIKE ?", (f"%{a.domain}%",))
+        if not rows_:
+            fail(f"no taxonomy domain '{a.domain}'",
+                 "domains: " + ", ".join(sorted({r["domain"] for r in
+                                                 con.execute("SELECT domain FROM taxonomy")})))
+        out({"ok": True, "domain": a.domain, "types": rows_})
+    grouped = {}
+    for r in con.execute("SELECT * FROM taxonomy ORDER BY domain, type_id"):
+        grouped.setdefault(r["domain"], []).append(
+            {"id": r["type_id"], "name": r["name"], "definition": r["definition"],
+             "examples": r["examples"]})
+    out({"ok": True, "domains": list(grouped), "count": sum(len(v) for v in grouped.values()),
+         "taxonomy": grouped})
+
+
+def cmd_fauna(con, a):
+    rows_ = (rows(con, "SELECT * FROM fauna WHERE id LIKE ? OR name LIKE ? OR habitat LIKE ?",
+                  (f"%{a.name}%", f"%{a.name}%", f"%{a.name}%")) if a.name
+             else rows(con, "SELECT * FROM fauna"))
+    out({"ok": True, "count": len(rows_), "fauna": rows_,
+         "note": "nothing here is supernatural; each is an adaptation with a cost"})
+
+
+def cmd_trade(con, a):
+    if a.good:
+        g = one(con, "SELECT * FROM trade_goods WHERE id LIKE ? OR name LIKE ?",
+                (f"%{a.good}%", f"%{a.good}%"))
+        if not g:
+            fail(f"no trade good '{a.good}'",
+                 "list: " + ", ".join(r["id"] for r in con.execute("SELECT id FROM trade_goods")))
+        out({"ok": True, "good": dict(g),
+             "routes": rows(con, "SELECT * FROM trade_routes WHERE good=?", (g["id"],))})
+    out({"ok": True, "goods": rows(con, "SELECT * FROM trade_goods"),
+         "routes": rows(con, "SELECT * FROM trade_routes"),
+         "note": "margin is before reputation; a Dreaded trader pays a quarter more and sells for less"})
+
+
+def cmd_salvage(con, a):
+    source = a.source or "wreck_ground"
+    roll = random.randint(1, 100)
+    r = one(con, "SELECT * FROM salvage_tables WHERE source=? AND ? BETWEEN lo AND hi", (source, roll))
+    if not r:
+        fail(f"no salvage table '{source}'",
+             "tables: " + ", ".join(sorted({x["source"] for x in
+                                            con.execute("SELECT source FROM salvage_tables")})))
+    out({"ok": True, "source": source, "d100": roll, "found": r["result"], "value": r["value"],
+         "note": "scavenge check first; this is what is there, not whether it is found"})
+
+
+def cmd_work(con, a):
+    rows_ = (rows(con, "SELECT * FROM work WHERE id LIKE ? OR where_found LIKE ?",
+                  (f"%{a.kind}%", f"%{a.kind}%")) if a.kind else rows(con, "SELECT * FROM work"))
+    out({"ok": True, "count": len(rows_), "work": rows_,
+         "crafting": rows(con, "SELECT * FROM crafting"),
+         "note": "work is what fills the days between crises, and it is where most NPCs are met"})
+
+
+# ----------------------------------------------------------------- violence texture
+
+def cmd_texture(con, a):
+    """Sensory material for narrating a specific act of violence in first person."""
+    dt = a.type or "ballistic"
+    region = a.region or "torso"
+    region = {"upper_arm": "arm", "hand": "arm", "thigh": "leg", "knee": "leg",
+              "shin": "leg", "foot": "leg", "skull": "head", "face": "head",
+              "throat": "head", "chest": "torso", "abdomen": "torso",
+              "pelvis": "torso", "spine": "torso"}.get(region, region)
+    tx = one(con, "SELECT * FROM violence_texture WHERE damage_type=? AND region=?", (dt, region)) or \
+         one(con, "SELECT * FROM violence_texture WHERE damage_type=? AND region='any'", (dt,)) or \
+         one(con, "SELECT * FROM violence_texture WHERE damage_type=?", (dt,))
+    if not tx:
+        fail(f"no texture for {dt} to the {region}",
+             "types: " + ", ".join(sorted({r["damage_type"] for r in
+                                           con.execute("SELECT damage_type FROM violence_texture")})))
+    phase = a.phase or "during"
+    out({"ok": True,
+         "damage_type": dt, "region": region,
+         "texture": {k: tx[k] for k in ("the_moment", "the_sound", "their_body",
+                                        "your_body", "seconds_after")},
+         "stress_now": rows(con, "SELECT id,trigger,first_person,mechanical FROM stress_responses "
+                                 "WHERE phase=?", (phase,)),
+         "beats": rows(con, "SELECT beat,name,what_happens,length,note FROM killing_beats ORDER BY beat"),
+         "craft": rows(con, "SELECT principle,do_this,not_this FROM pov_craft LIMIT 5"),
+         "instruction": ("Write it in first person, present tense. Use one detail, not three. "
+                         "The killing is short; the consequence is long.")})
+
+
+def cmd_aftermath(con, a):
+    window = a.window
+    rows_ = (rows(con, "SELECT * FROM aftermath WHERE window=?", (window,)) if window
+             else rows(con, "SELECT * FROM aftermath"))
+    out({"ok": True, "count": len(rows_), "aftermath": rows_,
+         "stress_after": rows(con, "SELECT * FROM stress_responses WHERE phase IN ('after','later')"),
+         "note": "sanity lands after the scene, not during it"})
+
+
+def cmd_pov(con, a):
+    out({"ok": True,
+         "craft": rows(con, "SELECT * FROM pov_craft"),
+         "beats": rows(con, "SELECT * FROM killing_beats ORDER BY beat"),
+         "principle": ("The prose does not enjoy this. Flat, exact, and specific. "
+                       "Let the facts carry it.")})
+
+
+# ----------------------------------------------------------------- narrative scope
+
+def _tok(text):
+    """Rough token estimate. Four characters to a token is close enough for budgeting."""
+    return max(1, len(str(text)) // 4)
+
+
+def cmd_brief(con, a):
+    """Assemble only what this scene needs, inside a token budget.
+
+    Priority order is deliberate: contradiction risk first, because a scene that
+    contradicts established fact is worse than a scene that is thin.
+    """
+    budget = a.budget or 1800
+    brief = {"ok": True, "scene": {"place": a.place, "with": a.npc, "about": a.about}}
+    candidates = []
+
+    def add(key, payload, priority):
+        """Collect the section. Trimming happens at the end, by priority, not arrival."""
+        if payload:
+            candidates.append((priority, key, payload))
+        return True
+
+    # 1. state the scene cannot contradict
+    san = int(save_get(con, "sanity", 50))
+    sb = band(con, "sanity", san)
+    add("player", {
+        "identity": {r["key"]: r["value"] for r in con.execute("SELECT * FROM identity")},
+        "hp": f"{save_get(con,'hp')}/{save_get(con,'hp_max')}",
+        "sanity": san, "sanity_band": sb["name"], "sanity_effect": sb["effects"],
+        "omega": save_get(con, "omega"), "location": save_get(con, "location"),
+        "carrying": [f"{r['item']} ({r['qty']})" for r in con.execute("SELECT * FROM inventory")],
+    }, 1)
+
+    # 2. facts already established about the participants and place
+    subjects = [x for x in (a.npc, a.place, a.about) if x]
+    facts = []
+    for subj in subjects:
+        for r in con.execute(
+                "SELECT day,subject,fact,contradicts_check FROM canon_facts "
+                "WHERE subject LIKE ? OR fact LIKE ? ORDER BY day DESC LIMIT 6",
+                (f"%{subj}%", f"%{subj}%")):
+            if dict(r) not in facts:
+                facts.append(dict(r))
+    if not subjects:
+        facts = [dict(r) for r in con.execute(
+            "SELECT day,subject,fact,contradicts_check FROM canon_facts ORDER BY day DESC LIMIT 5")]
+    add("established_facts", facts, 1)
+
+    # 3. how the people in this scene speak
+    if a.npc:
+        nv = one(con, "SELECT * FROM npc_voice WHERE npc LIKE ?", (f"%{a.npc}%",))
+        npc = one(con, "SELECT * FROM npcs WHERE id LIKE ? OR name LIKE ?",
+                  (f"%{a.npc}%", f"%{a.npc}%"))
+        if nv or npc:
+            voice = one(con, "SELECT * FROM voices WHERE id=?", (nv["base_voice"],)) if nv else None
+            add("speaker", {
+                "name": npc["name"] if npc else a.npc,
+                "status": npc["status"] if npc else "unknown",
+                "where": (npc["loc_detail"] or npc["loc"]) if npc else None,
+                "note": npc["note"] if npc else None,
+                "quirk": nv["quirk"] if nv else None,
+                "wants": nv["wants"] if nv else None,
+                "withholds": nv["withholds"] if nv else None,
+                "opening": nv["opening_note"] if nv else None,
+                "voice": {k: voice[k] for k in
+                          ("register", "cadence", "idiom", "oaths", "address", "never_says", "tell")}
+                if voice else None,
+            }, 1)
+
+    # the player's own culture voice, so their narration stays in register
+    ident_culture = one(con, "SELECT value FROM identity WHERE key='culture'")
+    if ident_culture:
+        pv = one(con, "SELECT * FROM voices WHERE scope='culture' AND scope_id=?",
+                 (ident_culture["value"],))
+        if pv:
+            add("player_voice", {k: pv[k] for k in ("register", "cadence", "idiom", "oaths", "never_says")}, 2)
+
+    # 4. idiom that belongs in this scene
+    lex = []
+    scopes = [a.npc, ident_culture["value"] if ident_culture else None]
+    for r in con.execute("SELECT term,meaning,usage,scope_id FROM lexicon WHERE scope='world'"):
+        lex.append(dict(r))
+    for sc in [x for x in scopes if x]:
+        for r in con.execute("SELECT term,meaning,usage,scope_id FROM lexicon WHERE scope_id LIKE ?",
+                             (f"%{sc}%",)):
+            if dict(r) not in lex:
+                lex.append(dict(r))
+    add("idiom", lex[:8], 2)
+
+    # 5. threads this scene could touch, heaviest first
+    threads = [dict(r) for r in con.execute(
+        "SELECT id,title,summary,next_beat,weight FROM narrative_threads "
+        "WHERE status='open' ORDER BY weight DESC LIMIT 4")]
+    add("open_threads", threads, 1)
+
+    # 6. the place
+    if a.place:
+        place = one(con, "SELECT * FROM cities WHERE name LIKE ? OR id LIKE ?",
+                    (f"%{a.place}%", f"%{a.place}%"))
+        region = one(con, "SELECT * FROM regions WHERE id LIKE ? OR name LIKE ?",
+                     (f"%{a.place}%", f"%{a.place}%"))
+        if place or region:
+            add("place", {
+                "city": {k: place[k] for k in ("name", "class", "souls", "faction", "standing", "note")}
+                if place else None,
+                "region": {k: region[k] for k in ("name", "terrain", "hazard", "lore")} if region else None,
+            }, 2)
+
+    # 7. what the last scene left hanging
+    last = [dict(r) for r in con.execute(
+        "SELECT day,place,summary,unresolved FROM scene_log ORDER BY id DESC LIMIT 2")]
+    if last:
+        add("previously", last, 2)
+
+    # 8. typography, only the elements likely to be used
+    wanted = ["speech", "interior", "choices"]
+    if a.about and any(w in str(a.about).lower() for w in
+                       ("fight", "kill", "combat", "violence", "ambush", "raid", "board")):
+        add("violence_craft", {
+            "beats": [dict(r) for r in con.execute(
+                "SELECT beat,name,what_happens,length FROM killing_beats ORDER BY beat")],
+            "principles": [dict(r) for r in con.execute(
+                "SELECT principle,do_this,not_this FROM pov_craft LIMIT 6")],
+            "stress": [dict(r) for r in con.execute(
+                "SELECT id,first_person FROM stress_responses WHERE phase='during'")],
+        }, 1)
+    if a.npc == "wick" or san < 60:
+        wanted.append("hallucination")
+    if a.place and "hold" in str(a.place).lower():
+        wanted.append("mechanical")
+    typo = [dict(r) for r in con.execute(
+        f"SELECT id,convention,example FROM typography WHERE id IN ({','.join('?' * len(wanted))})",
+        wanted)]
+    add("typography", typo, 1)
+
+    # fill by priority: what a scene cannot do without goes in first
+    spent, dropped = 0, []
+    for priority, key, payload in sorted(candidates, key=lambda x: x[0]):
+        cost = _tok(json.dumps(payload, ensure_ascii=False))
+        if priority > 1 and spent + cost > budget:
+            dropped.append({"section": key, "tokens": cost, "priority": priority})
+            continue
+        brief[key] = payload
+        spent += cost
+    brief["budget"] = {"limit_tokens": budget, "used_tokens": spent,
+                       "dropped_for_budget": dropped}
+    brief["instruction"] = (
+        "Write the scene from this. Do not restate the brief. Anything not covered here, "
+        "invent freely in register - then record it with: wa api fact --subject X --fact Y")
+    out(brief)
+
+
+def cmd_voice(con, a):
+    if a.npc:
+        nv = one(con, "SELECT * FROM npc_voice WHERE npc LIKE ?", (f"%{a.npc}%",))
+        if not nv:
+            fail(f"no voice profile for '{a.npc}'",
+                 "list: " + ", ".join(r["npc"] for r in con.execute("SELECT npc FROM npc_voice")))
+        v = one(con, "SELECT * FROM voices WHERE id=?", (nv["base_voice"],))
+        out({"ok": True, "npc": dict(nv), "voice": dict(v) if v else None})
+    rows_ = rows(con, "SELECT * FROM voices WHERE scope_id LIKE ?", (f"%{a.culture or ''}%",))
+    out({"ok": True, "count": len(rows_), "voices": rows_})
+
+
+def cmd_style(con, a):
+    rows_ = (rows(con, "SELECT * FROM typography WHERE id LIKE ? OR element LIKE ?",
+                  (f"%{a.element}%", f"%{a.element}%")) if a.element
+             else rows(con, "SELECT * FROM typography"))
+    out({"ok": True, "count": len(rows_), "conventions": rows_,
+         "principle": ("These are the house conventions, not a cage. Depart from them when the "
+                       "scene is better for it, and stay departed consistently.")})
+
+
+def cmd_fact(con, a):
+    """Record something the model just invented, so it becomes binding."""
+    if not (a.subject or "").strip() or not (a.fact or "").strip():
+        fail("a fact needs both a subject and a statement",
+             'example: --subject vell --fact "She keeps her dead engineer\'s tools."')
+    if len((a.fact or "").strip()) < 12:
+        fail("that fact is too short to bind anything",
+             "state it as a sentence a later scene could contradict")
+    day = int(save_get(con, "day", 1))
+    con.execute("INSERT INTO canon_facts(day,scope,subject,fact,source,contradicts_check) "
+                "VALUES(?,?,?,?,?,?)",
+                (day, a.scope, a.subject, a.fact, a.source or "narration", a.check or ""))
+    con.commit()
+    out({"ok": True, "recorded": {"day": day, "subject": a.subject, "fact": a.fact},
+         "total_facts": con.execute("SELECT COUNT(*) FROM canon_facts").fetchone()[0]})
+
+
+def cmd_scene(con, a):
+    """Close a scene: what happened, what is still hanging."""
+    if not (a.summary or "").strip() or len(a.summary.strip()) < 12:
+        fail("a scene summary must say what happened",
+             'example: --summary "Vell hailed over a relay and did not fire."')
+    day = int(save_get(con, "day", 1))
+    con.execute("INSERT INTO scene_log(day,place,participants,summary,unresolved) VALUES(?,?,?,?,?)",
+                (day, a.place or "", a.participants or "", a.summary, a.unresolved or ""))
+    if a.thread:
+        con.execute("UPDATE narrative_threads SET last_touched_day=?, next_beat=COALESCE(?,next_beat) "
+                    "WHERE id LIKE ?", (day, a.next_beat, f"%{a.thread}%"))
+    con.commit()
+    out({"ok": True, "logged": {"day": day, "place": a.place, "summary": a.summary},
+         "threads_open": [dict(r) for r in con.execute(
+             "SELECT id,title,next_beat FROM narrative_threads WHERE status='open'")]})
+
+
+def cmd_threads(con, a):
+    out({"ok": True, "threads": rows(con, "SELECT * FROM narrative_threads ORDER BY weight DESC"),
+         "recent_scenes": rows(con, "SELECT * FROM scene_log ORDER BY id DESC LIMIT 5")})
+
+
+# ----------------------------------------------------------------- adaptive adjudication
+
+def _infer_modifiers(con, text):
+    """Match a plainly described scene against the cue table."""
+    t = " " + re.sub(r"[^a-z0-9' ]+", " ", (text or "").lower()) + " "
+    found, seen = [], set()
+    for r in con.execute("SELECT c.modifier, c.phrase, m.value, m.category, m.guidance "
+                         "FROM modifier_cues c JOIN modifiers m ON m.id=c.modifier "
+                         "ORDER BY length(c.phrase) DESC"):
+        if r["modifier"] in seen:
+            continue
+        pos = t.find(r["phrase"])
+        if pos == -1:
+            continue
+        # a phrase inside a negation means the opposite: "no proper tools" is not proper tools
+        preceding = t[max(0, pos - 14):pos]
+        if re.search(r"\b(no|not|without|never|lacking|barely any)\s+(\w+\s+)?$", preceding):
+            continue
+        if True:
+            seen.add(r["modifier"])
+            found.append({"modifier": r["modifier"], "matched_phrase": r["phrase"],
+                          "value": r["value"], "category": r["category"],
+                          "guidance": r["guidance"]})
+    # Exclusive categories permit one entry - you cannot be behind partial and heavy cover
+    # at once. Environment, condition, position and equipment genuinely stack.
+    EXCLUSIVE = {"cover", "aim", "posture", "target"}
+    best, stacking = {}, []
+    for f in found:
+        if f["category"] in EXCLUSIVE:
+            cur = best.get(f["category"])
+            if cur is None or abs(f["value"]) > abs(cur["value"]):
+                best[f["category"]] = f
+        else:
+            stacking.append(f)
+    return list(best.values()) + stacking, found
+
+
+def _context_true(con, key, declared):
+    """Is this context active? Declared contexts win; otherwise try the stored test."""
+    if key in declared:
+        return True, "declared"
+    r = one(con, "SELECT sql_test FROM context_rules WHERE key=?", (key,))
+    if r and r["sql_test"]:
+        try:
+            v = con.execute(r["sql_test"]).fetchone()
+            if v and v[0]:
+                return True, "evaluated from live state"
+        except sqlite3.Error:
+            pass
+    return False, None
+
+
+def _identity_effects(con, skill_id, applies_class, declared):
+    """Effects may target a skill id, an attribute (covering every skill built on it),
+    or a broad class such as ranged, melee or any."""
+    """Traits, bloodline, upbringing and history that bear on this particular roll."""
+    ident = {r["key"]: r["value"] for r in con.execute("SELECT * FROM identity")}
+    sources = [("bloodline", ident.get("bloodline")), ("upbringing", ident.get("upbringing")),
+               ("formative", ident.get("formative")), ("culture", ident.get("culture"))]
+    # traits the character actually holds
+    for r in con.execute("SELECT id FROM traits"):
+        if r["id"] in (ident.get("traits") or "") or r["id"] == ident.get("trait"):
+            sources.append(("trait", r["id"]))
+    if ident.get("culture") == "skyborn":
+        sources.append(("trait", "technomancer"))   # this character's declared trait
+        sources.append(("trait", "frail_lungs"))
+    applied, skipped = [], []
+    for stype, sid in sources:
+        if not sid:
+            continue
+        for e in con.execute("SELECT * FROM effects WHERE source_type=? AND source_id=?", (stype, sid)):
+            targets = {skill_id, applies_class, "any"}
+            sk_row = one(con, "SELECT attr FROM skills WHERE id=?", (skill_id,))
+            if sk_row:
+                targets.add(sk_row["attr"])
+            if e["applies_to"] not in targets:
+                continue
+            if e["context"]:
+                active, how = _context_true(con, e["context"], declared)
+                if not active:
+                    skipped.append({"source": f"{stype}:{sid}", "value": e["value"],
+                                    "needs_context": e["context"], "note": e["note"]})
+                    continue
+                applied.append({"source": f"{stype}:{sid} ({e['context']})", "value": e["value"],
+                                "note": e["note"], "context_via": how})
+            else:
+                applied.append({"source": f"{stype}:{sid}", "value": e["value"], "note": e["note"]})
+    return applied, skipped
+
+
+def cmd_situation(con, a):
+    """Describe a scene in plain language; get the modifiers it implies."""
+    chosen, all_matches = _infer_modifiers(con, a.text)
+    declared = [c.strip() for c in (a.context or "").split(",") if c.strip()]
+    skill_id = a.skill or "gunplay"
+    sk = one(con, "SELECT * FROM skills WHERE id LIKE ?", (f"%{skill_id}%",))
+    applies_class = "melee" if (sk and sk["id"] == "brawl") else "ranged"
+    ident_applied, ident_skipped = _identity_effects(con, sk["id"] if sk else skill_id,
+                                                     applies_class, declared)
+    auto = _automatic_mods(con, sk["id"] if sk else skill_id)
+    total = (sum(m["value"] for m in chosen) + sum(e["value"] for e in ident_applied)
+             + sum(x["value"] for x in auto))
+    out({"ok": True, "description": a.text, "skill": sk["id"] if sk else skill_id,
+         "inferred_modifiers": chosen,
+         "all_phrase_matches": all_matches,
+         "identity_effects": ident_applied,
+         "identity_dormant": ident_skipped,
+         "automatic_penalties": auto,
+         "net_modifier": total,
+         "apply_with": ("wa api resolve --skill %s --mods %s --situation \"%s\""
+                        % (sk["id"] if sk else skill_id,
+                           ",".join(m["modifier"] for m in chosen) or "none",
+                           (a.text or "")[:60])),
+         "note": "nothing here is committed; pass the same text to resolve or shoot"})
+
+
+def cmd_promote(con, a):
+    """Ad hoc rulings that keep recurring should become part of the library."""
+    rows_ = rows(con, "SELECT * FROM adhoc_log WHERE uses>=? ORDER BY uses DESC", (a.threshold,))
+    out({"ok": True, "threshold": a.threshold, "candidates": rows_,
+         "note": ("Define recurring rulings so they are consistent: "
+                  "wa api forge define --table modifiers --data '{...}'")})
+
+
+# ----------------------------------------------------------------- modifiers and combat
+
+def cmd_modifiers(con, a):
+    """The library a game master selects from, with guidance on when each applies."""
+    clauses, params = [], []
+    if a.category:
+        clauses.append("category LIKE ?"); params.append(f"%{a.category}%")
+    if a.applies:
+        clauses.append("(applies_to=? OR applies_to='any')"); params.append(a.applies)
+    where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+    groups = {}
+    for r in con.execute(f"SELECT * FROM modifiers {where} ORDER BY category, value DESC", params):
+        groups.setdefault(r["category"], []).append(
+            {"id": r["id"], "value": r["value"], "applies_to": r["applies_to"],
+             "guidance": r["guidance"], "stacks": r["stacks"]})
+    out({"ok": True, "categories": groups,
+         "count": sum(len(v) for v in groups.values()),
+         "usage": "wa api resolve --skill gunplay --dc 11 --mods aimed_2s,cover_partial,ash_haze",
+         "note": "ad hoc modifiers are allowed: --adhoc '-2:improvised grip'"})
+
+
+def _collect_mods(con, mod_csv, adhoc_list):
+    applied, total, unknown, seen = [], 0, [], set()
+    for name in [m.strip() for m in (mod_csv or "").split(",") if m.strip()]:
+        r = one(con, "SELECT * FROM modifiers WHERE id=?", (name,)) or \
+            one(con, "SELECT * FROM modifiers WHERE id LIKE ?", (f"%{name}%",))
+        if r:
+            if r["id"] in seen:
+                continue
+            seen.add(r["id"])
+            applied.append({"id": r["id"], "value": r["value"], "guidance": r["guidance"],
+                            "category": r["category"], "stacks": r["stacks"]})
+            total += r["value"]
+        else:
+            unknown.append(name)
+    for item in adhoc_list or []:
+        val, _, why = str(item).partition(":")
+        try:
+            v = int(val)
+        except ValueError:
+            unknown.append(item); continue
+        applied.append({"id": "adhoc", "value": v, "guidance": why or "game master judgement"})
+        total += v
+    return applied, total, unknown
+
+
+def _automatic_mods(con, skill_id):
+    """Penalties the world imposes whether or not the game master remembers them."""
+    auto = []
+    san = int(save_get(con, "sanity", 50))
+    if band(con, "sanity", san)["name"] == "Insane" and skill_id == "gunplay":
+        auto.append({"source": "Insane band", "value": -4})
+    for c in con.execute("SELECT c.name,c.effect FROM active_conditions ac "
+                         "JOIN conditions c ON c.id=ac.condition"):
+        if "-2 to all" in c["effect"] or "-2 everything" in c["effect"]:
+            auto.append({"source": c["name"], "value": -2})
+    bleed = con.execute("SELECT COALESCE(SUM(w.blood_rate),0) FROM active_wounds aw "
+                        "JOIN wounds w ON w.id=aw.wound WHERE aw.treated=0").fetchone()[0]
+    if bleed and bleed >= 3:
+        auto.append({"source": f"bleeding {bleed}/round", "value": -3})
+    survival, worst = _survival_penalties(con)
+    if worst:
+        source = next(p["source"] for p in survival if p["value"] == worst)
+        auto.append({"source": f"survival: {source}", "value": worst})
+    return auto
+
+
+def _log_adhoc(con, adhoc_list):
+    day = int(save_get(con, "day", 1))
+    for item in adhoc_list or []:
+        val, _, why = str(item).partition(":")
+        try:
+            v = int(val)
+        except ValueError:
+            continue
+        key = (why or "unlabelled").strip().lower()[:80]
+        con.execute("""INSERT INTO adhoc_log(phrase,value,uses,first_day,last_day)
+                       VALUES(?,?,1,?,?)
+                       ON CONFLICT(phrase) DO UPDATE SET uses=uses+1, last_day=excluded.last_day""",
+                    (key, v, day, day))
+    con.commit()
+
+
+def cmd_resolve(con, a):
+    sk = one(con, "SELECT s.*, COALESCE(k.rank,0) rank FROM skills s "
+                  "LEFT JOIN skill_ranks k ON k.skill=s.id WHERE s.id LIKE ?", (f"%{a.skill}%",))
+    if not sk:
+        fail(f"no skill matching '{a.skill}'",
+             "list: " + ", ".join(r["id"] for r in con.execute("SELECT id FROM skills")))
+    attr = one(con, "SELECT * FROM attributes WHERE attr=?", (sk["attr"],))
+    parts = [{"source": f"{sk['attr']} {attr['score']}", "value": modifier(attr["score"])},
+             {"source": f"{sk['id']} rank", "value": sk["rank"]}]
+    support = related_skill_modifiers(con, primary=sk["id"],
+                                      action=a.situation or "", requested=a.support)
+    if support["unknown"]:
+        fail("unknown supporting skill(s)", ", ".join(support["unknown"]))
+    parts.extend(support["applied"])
+    applied, _, unknown = _collect_mods(con, a.mods, a.adhoc)
+    parts.extend({"source": m["id"], "value": m["value"], "guidance": m["guidance"]} for m in applied)
+
+    inferred = []
+    if getattr(a, "situation", None):
+        chosen, _all = _infer_modifiers(con, a.situation)
+        have = {m["id"] for m in applied}
+        exclusive_categories = {m["category"] for m in applied
+                                if m.get("category") in {"aim", "cover", "target"}}
+        for m in chosen:
+            if m["modifier"] not in have and m["category"] not in exclusive_categories:
+                inferred.append(m)
+                parts.append({"source": f"{m['modifier']} (inferred)", "value": m["value"],
+                              "guidance": f"matched '{m['matched_phrase']}'"})
+
+    declared = [c.strip() for c in (getattr(a, "context", "") or "").split(",") if c.strip()]
+    ident_applied, ident_skipped = _identity_effects(con, sk["id"], "any", declared)
+    for e in ident_applied:
+        parts.append({"source": e["source"], "value": e["value"], "guidance": e["note"]})
+
+    auto = _automatic_mods(con, sk["id"])
+    parts.extend(auto)
+    if a.commit:
+        _log_adhoc(con, a.adhoc)
+    total_mod = sum(p["value"] for p in parts)
+    die = random.randint(1, 20)
+    total = die + total_mod
+    dc = a.dc if a.dc is not None else 11
+    res = {"ok": True, "skill": sk["id"], "die": die, "modifier_total": total_mod,
+           "total": total, "dc": dc, "margin": total - dc,
+           "outcome": ("critical" if die == 20 else "fumble" if die == 1
+                       else "success" if total >= dc else "failure"),
+           "breakdown": parts, "automatic_penalties": auto,
+           "identity_effects": ident_applied, "inferred_from_situation": inferred,
+           "supporting_skills": support}
+    if ident_skipped:
+        res["identity_dormant"] = ident_skipped
+    if unknown:
+        res["unknown_modifiers"] = unknown; res["hint"] = "see: wa api modifiers"
+    if a.seconds:
+        res["time_cost_seconds"] = a.seconds
+    out(res)
+
+
+def applies_class_for(wpn):
+    return "melee" if wpn["class"] == "melee" else "ranged"
+
+
+def cmd_shoot(con, a):
+    if a.distance is not None and a.distance < 0:
+        fail("distance cannot be negative", "--distance is measured in metres")
+    valid_aims = {r["aim"] for r in con.execute("SELECT DISTINCT aim FROM hit_distribution")}
+    if a.aim not in valid_aims:
+        fail(f"unknown aim distribution '{a.aim}'", "valid: " + ", ".join(sorted(valid_aims)))
+    wpn = one(con, "SELECT * FROM weapons WHERE id LIKE ? OR name LIKE ?",
+              (f"%{a.weapon}%", f"%{a.weapon}%"))
+    if not wpn:
+        fail(f"no weapon matching '{a.weapon}'",
+             "list: " + ", ".join(r["id"] for r in con.execute("SELECT id FROM weapons")))
+
+    band_row = None
+    if a.distance is not None:
+        eff, mx = wpn["effective_m"], wpn["max_m"]
+        key = ("point_blank" if a.distance <= 2 else "close" if a.distance <= eff / 4
+               else "effective" if a.distance <= eff else "long" if a.distance <= eff * 2
+               else "extreme" if a.distance <= mx else "beyond")
+        band_row = one(con, "SELECT * FROM range_bands WHERE band=?", (key,))
+        if band_row["modifier"] == -99:
+            out({"ok": True, "weapon": wpn["name"], "range_band": key, "outcome": "out_of_range",
+                 "distance_m": a.distance, "max_m": mx, "note": "the round will not reach"})
+
+    skill_id = "brawl" if wpn["class"] == "melee" else "gunplay"
+    sk = one(con, "SELECT s.*, COALESCE(k.rank,0) rank FROM skills s "
+                  "LEFT JOIN skill_ranks k ON k.skill=s.id WHERE s.id=?", (skill_id,))
+    attr = one(con, "SELECT * FROM attributes WHERE attr=?", (sk["attr"],))
+    parts = [{"source": f"{sk['attr']} {attr['score']}", "value": modifier(attr["score"])},
+             {"source": f"{skill_id} rank", "value": sk["rank"]},
+             {"source": f"{wpn['name']} handling", "value": wpn["handling"]}]
+    support = related_skill_modifiers(con, primary=skill_id,
+                                      action=a.situation or "", requested=a.support)
+    if support["unknown"]:
+        fail("unknown supporting skill(s)", ", ".join(support["unknown"]))
+    parts.extend(support["applied"])
+    if band_row:
+        parts.append({"source": f"range {band_row['band']} ({a.distance}m)",
+                      "value": band_row["modifier"]})
+    applied, _, unknown = _collect_mods(con, a.mods, a.adhoc)
+    parts.extend({"source": m["id"], "value": m["value"], "guidance": m["guidance"]} for m in applied)
+
+    inferred = []
+    if getattr(a, "situation", None):
+        chosen, _all = _infer_modifiers(con, a.situation)
+        have = {m["id"] for m in applied}
+        exclusive_categories = {m["category"] for m in applied
+                                if m.get("category") in {"aim", "cover", "target"}}
+        for m in chosen:
+            if m["modifier"] not in have and m["category"] not in exclusive_categories:
+                inferred.append(m)
+                parts.append({"source": f"{m['modifier']} (inferred)", "value": m["value"],
+                              "guidance": f"matched '{m['matched_phrase']}'"})
+    declared = [c.strip() for c in (getattr(a, "context", "") or "").split(",") if c.strip()]
+    ident_applied, _skipped = _identity_effects(con, skill_id, applies_class_for(wpn), declared)
+    for e in ident_applied:
+        parts.append({"source": e["source"], "value": e["value"], "guidance": e["note"]})
+    if "spread forgives" in (wpn["notes"] or ""):
+        neg = sum(p["value"] for p in parts if p["value"] < 0)
+        offset = min(2, abs(neg))
+        if offset:
+            parts.append({"source": "spread pattern forgives aim", "value": offset})
+    parts.extend(_automatic_mods(con, skill_id))
+
+    sub = None
+    if a.zone:
+        sub = one(con, "SELECT * FROM sub_locations WHERE id LIKE ? OR name LIKE ?",
+                  (f"%{a.zone}%", f"%{a.zone}%"))
+        if not sub:
+            fail(f"no sub-location matching '{a.zone}'",
+                 "list: " + ", ".join(r["id"] for r in con.execute("SELECT id FROM sub_locations")))
+        parts.append({"source": f"called shot: {sub['name']}", "value": sub["size_mod"]})
+
+    total_mod = sum(p["value"] for p in parts)
+    die = random.randint(1, 20)
+    total = die + total_mod
+    dc = a.dc if a.dc is not None else 9
+    hit = die == 20 or (die != 1 and total >= dc)
+
+    res = {"ok": True, "committed": False,
+           "weapon": {"id": wpn["id"], "name": wpn["name"], "damage": wpn["damage"],
+                      "damage_type": wpn["damage_type"], "cycle_seconds": wpn["cycle_seconds"],
+                      "reload_seconds": wpn["reload_seconds"], "capacity": wpn["capacity"],
+                      "armour_pierce": wpn["armour_pierce"]},
+           "range_band": band_row["band"] if band_row else None,
+           "die": die, "modifier_total": total_mod, "total": total, "dc": dc,
+           "breakdown": parts,
+           "identity_effects": ident_applied,
+           "supporting_skills": support,
+           "inferred_from_situation": inferred,
+           "outcome": ("critical" if die == 20 else "fumble" if die == 1
+                       else "hit" if hit else "miss"),
+           "timing": {"cycle_seconds": wpn["cycle_seconds"],
+                      "reload_seconds": wpn["reload_seconds"],
+                      "note": f"next shot available after {wpn['cycle_seconds']}s"}}
+    if unknown:
+        res["unknown_modifiers"] = unknown
+
+    if hit:
+        if not sub:
+            roll = random.randint(1, 100)
+            aim = a.aim or "unaimed"
+            d = one(con, "SELECT sub_location FROM hit_distribution WHERE aim=? AND ? BETWEEN lo AND hi",
+                    (aim, roll)) or \
+                one(con, "SELECT sub_location FROM hit_distribution WHERE aim='unaimed' AND ? BETWEEN lo AND hi",
+                    (roll,))
+            sub = one(con, "SELECT * FROM sub_locations WHERE id=?", (d["sub_location"],))
+            res["location_roll"] = {"aim": aim, "d100": roll}
+        res["hit_location"] = {"id": sub["id"], "name": sub["name"], "parent": sub["parent"],
+                               "structures": sub["structures"],
+                               "armour_typical": sub["armour_typical"], "effect": sub["effect"]}
+        damage_roll = roll_damage(wpn["damage"], strength_modifier=modifier(attr["score"]))
+        trauma = resolve_trauma(
+            damage_type=wpn["damage_type"], parent=sub["parent"],
+            raw_damage=damage_roll["raw"], armour=sub["armour_typical"],
+            armour_pierce=wpn["armour_pierce"], critical=die == 20)
+        res["damage_roll"] = damage_roll
+        res["trauma"] = trauma
+        dt = one(con, "SELECT * FROM damage_types WHERE id=?", (wpn["damage_type"],))
+        if dt:
+            res["damage_effect"] = {"type": dt["name"], "against_soft": dt["against_soft"],
+                                    "against_armour": dt["against_armour"],
+                                    "wound_bias": dt["wound_bias"],
+                                    "net_armour": max(0, sub["armour_typical"] - wpn["armour_pierce"])}
+        region = sub["parent"]
+        broad = ("head" if region in ("skull", "face", "throat")
+                 else "torso" if region in ("chest", "abdomen", "pelvis", "spine")
+                 else "arm" if region in ("upper_arm", "hand")
+                 else "leg" if region in ("thigh", "knee", "shin", "foot")
+                 else "limb")
+        tx = one(con, "SELECT * FROM violence_texture WHERE damage_type=? AND region=?",
+                 (wpn["damage_type"], broad)) or \
+             one(con, "SELECT * FROM violence_texture WHERE damage_type=? AND region='any'",
+                 (wpn["damage_type"],))
+        if not tx:
+            texture_family = {"cleaving": "cutting", "hooking": "cutting"}.get(wpn["damage_type"])
+            if texture_family:
+                tx = one(con, "SELECT * FROM violence_texture WHERE damage_type=? AND region=?",
+                         (texture_family, broad)) or one(
+                             con, "SELECT * FROM violence_texture WHERE damage_type=? AND region='any'",
+                             (texture_family,))
+        if tx:
+            res["texture"] = {k: tx[k] for k in ("the_moment", "the_sound", "their_body",
+                                                 "your_body", "seconds_after")}
+            res["first_person"] = {
+                "perspective": "first_person", "tense": "present",
+                "text": " ".join(part.strip() for part in
+                                  (tx["your_body"], trauma_observation(trauma) or tx["the_moment"],
+                                   "" if not trauma["penetrated"] or trauma["dismemberment"] else tx["their_body"],
+                                   "" if not trauma["penetrated"] else tx["seconds_after"]) if part),
+                "constraints": ("The resolved anatomy and outcome are immutable. Keep the violence "
+                                "brief, physical, non-celebratory, and limited to observed facts.")}
+            res["narrate"] = ("First person, present tense. Sensation, impact, anatomy, consequence. "
+                              "Do not add a second wound or revise the mechanical result.")
+        wnd = one(con, "SELECT * FROM wounds WHERE id=?", (sub["wound_hint"].split(" / ")[0].strip(),))
+        if wnd:
+            res["wound"] = dict(wnd)
+            res["medical_reality"] = {
+                "immediate": wnd["immediate"], "functional_effect": trauma["function"],
+                "bleeding_per_round": wnd["blood_rate"] if trauma["penetrated"] else 0,
+                "ongoing": wnd["ongoing"] if trauma["penetrated"] else "observe for blunt trauma",
+                "treatment": wnd["treatment"] if trauma["penetrated"] else "inspect armour and underlying tissue",
+                "untreated": wnd["untreated"] if trauma["penetrated"] else "bruising or occult injury remains possible"}
+            res["aftermath"] = {
+                "seconds": rows(con, "SELECT subject,detail,sanity_note FROM aftermath WHERE window='seconds'"),
+                "minutes": rows(con, "SELECT subject,detail,sanity_note FROM aftermath WHERE window='minutes'"),
+                "continuity": ("Dismemberment, destroyed function, treatment, witnesses, and blood debt "
+                               "remain true after initiative ends.")}
+            if a.commit:
+                res["note"] = ("The hit describes the target, not the player character. "
+                               "No player wound was persisted; use 'wound --commit' when the player is hit.")
+        if "first_person" not in res:
+            observed = trauma_observation(trauma)
+            res["first_person"] = {
+                "perspective": "first_person", "tense": "present",
+                "text": observed or (f"The {wpn['name']} strikes the {sub['name'].lower()}. "
+                                     f"{sub['effect']}"),
+                "constraints": ("The resolved anatomy, penetration, function, and outcome are immutable. "
+                                "Do not invent additional wounds or knowledge unavailable to the actor.")}
+    else:
+        res["first_person"] = {
+            "perspective": "first_person", "tense": "present",
+            "text": ("The weapon moves in my hands. The shot is gone before I can correct it. "
+                     "The target is still moving."),
+            "constraints": "A miss causes no wound; do not invent contact or injury."
+        }
+    out(res)
+
+
+def cmd_weapons(con, a):
+    ws = rows(con, "SELECT * FROM weapons WHERE id LIKE ? OR class LIKE ?",
+              (f"%{a.weapon or ''}%", f"%{a.weapon or ''}%"))
+    out({"ok": True, "count": len(ws), "weapons": ws,
+         "range_bands": rows(con, "SELECT * FROM range_bands"),
+         "damage_types": rows(con, "SELECT * FROM damage_types")})
+
+
+def cmd_anatomy(con, a):
+    subs = (rows(con, "SELECT * FROM sub_locations WHERE parent LIKE ?", (f"%{a.parent}%",))
+            if a.parent else rows(con, "SELECT * FROM sub_locations"))
+    out({"ok": True, "count": len(subs), "sub_locations": subs,
+         "aim_tables": [r["aim"] for r in con.execute("SELECT DISTINCT aim FROM hit_distribution")]})
+
+
+COMMANDS = {
+    "state": cmd_state, "roll": cmd_roll, "skill": cmd_skill, "attack": cmd_attack,
+    "act": cmd_act, "wound": cmd_wound, "treat": cmd_treat, "clock": cmd_clock, "turn": cmd_turn,
+    "progression": cmd_progression,
+    "lookup": cmd_lookup, "schema": cmd_schema,
+    "modifiers": cmd_modifiers, "resolve": cmd_resolve, "shoot": cmd_shoot,
+    "weapons": cmd_weapons, "anatomy": cmd_anatomy,
+    "situation": cmd_situation, "promote": cmd_promote,
+    "vitals": cmd_vitals, "sleep": cmd_sleep, "elapse": cmd_elapse,
+    "group": cmd_group, "flight": cmd_flight, "rig": cmd_rig, "party": cmd_party,
+    "city": cmd_city, "map": cmd_map, "cover": cmd_cover, "travel": cmd_travel,
+    "discover": cmd_discover,
+    "origins": cmd_origins, "create": cmd_create, "roster": cmd_roster,
+    "person": cmd_person, "ripple": cmd_ripple,
+    "types": cmd_types, "fauna": cmd_fauna, "trade": cmd_trade,
+    "salvage": cmd_salvage, "work": cmd_work,
+    "texture": cmd_texture, "aftermath": cmd_aftermath, "pov": cmd_pov,
+    "brief": cmd_brief, "voice": cmd_voice, "style": cmd_style,
+    "fact": cmd_fact, "scene": cmd_scene, "threads": cmd_threads,
+}
+
+
+def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    # "--adhoc -2:reason" looks like an option to argparse; rewrite it to "--adhoc=-2:reason"
+    normalised = []
+    i = 0
+    while i < len(argv):
+        if argv[i] == "--adhoc" and i + 1 < len(argv):
+            normalised.append(f"--adhoc={argv[i + 1]}")
+            i += 2
+            continue
+        normalised.append(argv[i])
+        i += 1
+    argv = normalised
+
+    if argv and argv[0] == "forge":
+        from wandering_age import forge
+        return forge.main(argv[1:])
+
+    p = JSONArgumentParser(prog="wandering_age.api", description=__doc__)
+    sub = p.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("state")
+    sub.add_parser("schema")
+    r = sub.add_parser("roll"); r.add_argument("--attr", required=True); r.add_argument("--dc", type=int)
+    s = sub.add_parser("skill"); s.add_argument("--skill", required=True); s.add_argument("--dc", type=int)
+    k = sub.add_parser("attack"); k.add_argument("--zone", required=True); k.add_argument("--skill", default="gunplay")
+    c = sub.add_parser("act"); c.add_argument("--act", required=True)
+    c.add_argument("--victim", default=""); c.add_argument("--commit", action="store_true")
+    w = sub.add_parser("wound"); w.add_argument("--location", required=True)
+    w.add_argument("--mechanism", default="any"); w.add_argument("--commit", action="store_true")
+    trt = sub.add_parser("treat"); trt.add_argument("--id", type=int)
+    trt.add_argument("--note"); trt.add_argument("--commit", action="store_true")
+    cl = sub.add_parser("clock"); cl.add_argument("actions", nargs="+")
+    t = sub.add_parser("turn"); t.add_argument("--action", required=True)
+    t.add_argument("--skill"); t.add_argument("--dc", type=int)
+    t.add_argument("--support", default="", help="comma-separated related skills bearing on the action")
+    t.add_argument("--context", default="", help="comma-separated active context keys")
+    t.add_argument("--attribute", help="attribute proposed when an unknown skill needs forging")
+    t.add_argument("--advance-days", type=int, default=0); t.add_argument("--bleed", action="store_true")
+    t.add_argument("--commit", action="store_true")
+    pg = sub.add_parser("progression"); pg.add_argument("--limit", type=int, default=20)
+    lu = sub.add_parser("lookup"); lu.add_argument("query")
+
+    m = sub.add_parser("modifiers"); m.add_argument("--category"); m.add_argument("--applies")
+    rs = sub.add_parser("resolve")
+    rs.add_argument("--skill", required=True); rs.add_argument("--dc", type=int)
+    rs.add_argument("--mods", default=""); rs.add_argument("--adhoc", action="append")
+    rs.add_argument("--seconds", type=float)
+    rs.add_argument("--situation", help="describe the scene; modifiers are inferred")
+    rs.add_argument("--support", default="", help="comma-separated related skills bearing on the action")
+    rs.add_argument("--context", help="comma-separated context keys, e.g. exertion_round_3")
+    rs.add_argument("--commit", action="store_true", help="record ad-hoc rulings")
+    sh = sub.add_parser("shoot")
+    sh.add_argument("--weapon", required=True); sh.add_argument("--distance", type=int)
+    sh.add_argument("--zone"); sh.add_argument("--aim", default="unaimed")
+    sh.add_argument("--mods", default=""); sh.add_argument("--adhoc", action="append")
+    sh.add_argument("--dc", type=int); sh.add_argument("--commit", action="store_true")
+    sh.add_argument("--situation", help="describe the scene; modifiers are inferred")
+    sh.add_argument("--support", default="", help="comma-separated related skills bearing on the shot")
+    sh.add_argument("--context", help="comma-separated context keys")
+    wp = sub.add_parser("weapons"); wp.add_argument("--weapon")
+    an = sub.add_parser("anatomy"); an.add_argument("--parent")
+    si = sub.add_parser("situation"); si.add_argument("text"); si.add_argument("--skill")
+    si.add_argument("--context")
+    pr = sub.add_parser("promote"); pr.add_argument("--threshold", type=int, default=2)
+    br = sub.add_parser("brief"); br.add_argument("--place"); br.add_argument("--npc")
+    br.add_argument("--about"); br.add_argument("--budget", type=int)
+    sub.add_parser("origins")
+    cr = sub.add_parser("create"); cr.add_argument("--origin"); cr.add_argument("--name")
+    cr.add_argument("--successor", action="store_true"); cr.add_argument("--commit", action="store_true")
+    cr.add_argument("--fate"); cr.add_argument("--epitaph")
+    sub.add_parser("roster")
+    pe = sub.add_parser("person"); pe.add_argument("--culture")
+    rp = sub.add_parser("ripple"); rp.add_argument("--event"); rp.add_argument("--subject")
+    rp.add_argument("--commit", action="store_true")
+    ty = sub.add_parser("types"); ty.add_argument("--domain")
+    fn = sub.add_parser("fauna"); fn.add_argument("--name")
+    tr = sub.add_parser("trade"); tr.add_argument("--good")
+    sv = sub.add_parser("salvage"); sv.add_argument("--source")
+    wk = sub.add_parser("work"); wk.add_argument("--kind")
+    tx = sub.add_parser("texture"); tx.add_argument("--type"); tx.add_argument("--region")
+    tx.add_argument("--phase")
+    af = sub.add_parser("aftermath"); af.add_argument("--window")
+    sub.add_parser("pov")
+    vo = sub.add_parser("voice"); vo.add_argument("--npc"); vo.add_argument("--culture")
+    st = sub.add_parser("style"); st.add_argument("--element")
+    fa = sub.add_parser("fact"); fa.add_argument("--subject", required=True)
+    fa.add_argument("--fact", required=True); fa.add_argument("--scope", default="world")
+    fa.add_argument("--source"); fa.add_argument("--check")
+    sc = sub.add_parser("scene"); sc.add_argument("--summary", required=True)
+    sc.add_argument("--place"); sc.add_argument("--participants"); sc.add_argument("--unresolved")
+    sc.add_argument("--thread"); sc.add_argument("--next-beat", dest="next_beat")
+    sub.add_parser("threads")
+    sub.add_parser("vitals")
+    sl = sub.add_parser("sleep"); sl.add_argument("--hours", type=float, default=8)
+    sl.add_argument("--rough", action="store_true"); sl.add_argument("--commit", action="store_true")
+    el = sub.add_parser("elapse"); el.add_argument("--hours", type=float, default=1)
+    el.add_argument("--commit", action="store_true")
+    gr = sub.add_parser("group"); gr.add_argument("--enemies", type=int, default=1)
+    gr.add_argument("--allies", type=int, default=0); gr.add_argument("--morale", type=int)
+    fl = sub.add_parser("flight"); fl.add_argument("--maneuver"); fl.add_argument("--speed", type=int)
+    fl.add_argument("--fall", type=int)
+    rg = sub.add_parser("rig"); rg.add_argument("--acquire"); rg.add_argument("--name")
+    rg.add_argument("--fuel", type=float)
+    rg.add_argument("--commit", action="store_true")
+    pa = sub.add_parser("party"); pa.add_argument("--add"); pa.add_argument("--role")
+    pa.add_argument("--hp", type=int); pa.add_argument("--morale", type=int)
+    pa.add_argument("--loyalty", type=int); pa.add_argument("--skills"); pa.add_argument("--wants")
+    ci = sub.add_parser("city"); ci.add_argument("city", nargs="?")
+    mp = sub.add_parser("map"); mp.add_argument("--place")
+    cv = sub.add_parser("cover"); cv.add_argument("--take"); cv.add_argument("--leave", action="store_true")
+    cv.add_argument("--hit", type=int); cv.add_argument("--note")
+    tv = sub.add_parser("travel"); tv.add_argument("--region"); tv.add_argument("--chart", action="store_true")
+    tv.add_argument("--origin"); tv.add_argument("--destination")
+    tv.add_argument("--uncharted", action="store_true"); tv.add_argument("--commit", action="store_true")
+    ds = sub.add_parser("discover"); ds.add_argument("--place"); ds.add_argument("--how")
+    ds.add_argument("--note")
+    a = p.parse_args(argv)
+
+    try:
+        con = connect()
+    except SystemExit as ex:
+        fail(str(ex), "run: python3 db/build.py --from-dump")
+    try:
+        COMMANDS[a.cmd](con, a)
+    except SystemExit:
+        raise
+    except Exception as ex:
+        con.rollback()
+        fail(f"{type(ex).__name__}: {ex}", "the operation was rolled back; verify the database with 'python3 wa audit'")
+    finally:
+        con.close()
+
+
+if __name__ == "__main__":
+    main()

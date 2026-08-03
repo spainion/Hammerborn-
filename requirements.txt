@@ -1,0 +1,4 @@
+# core engine requires only the Python standard library (3.11+)
+# optional, for book generation:
+weasyprint>=60      # PDF
+ebooklib>=0.18      # EPUB
