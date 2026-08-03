@@ -1238,6 +1238,35 @@ def test_declared_python_floor_and_package_versions_stay_aligned():
     assert project["project"]["version"] == wandering_age.__version__
 
 
+def test_impossible_action_is_attempted_but_luck_cannot_break_physics():
+    result, code = _api(
+        "turn", "--action", "I jump from the ground onto the cloud-city unaided",
+        "--skill", "brawl", "--dc", "5", "--limit", "physics", "--risk", "lethal",
+        "--consequence", "bodily")
+    assert code == 0
+    resolution = result["resolution"]
+    assert resolution["outcome"] == "impossible"
+    assessment = resolution["attempt_assessment"]
+    assert assessment["declared_action_allowed"] is True
+    assert assessment["declared_result_possible"] is False
+    assert assessment["consequence"]["severity"] == "potentially_fatal"
+    assert "wound" in assessment["consequence"]["required_followup"]
+
+
+def test_untrained_knowledge_cannot_be_created_by_a_lucky_roll():
+    result, code = _api(
+        "turn", "--action", "I derive the sealed Guild resonator process from memory",
+        "--skill", "brawl", "--dc", "5", "--limit", "knowledge", "--risk", "severe",
+        "--consequence", "social")
+    assert code == 0
+    assessment = result["resolution"]["attempt_assessment"]
+    assert assessment["final_outcome"] in {"failure", "fumble"}
+    assert "lacks the trained knowledge" in assessment["reason"]
+    assert assessment["consequence"]["action_still_attempted"] is True
+    assert assessment["consequence"]["domain"] == "social"
+    assert "required_followup" not in assessment["consequence"]
+
+
 if __name__ == "__main__":
     fns = [(n, f) for n, f in sorted(globals().items()) if n.startswith("test_")]
     failed = 0

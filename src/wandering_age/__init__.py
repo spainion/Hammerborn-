@@ -1,2 +1,2 @@
 """The Wandering Age - a database-driven grimdark RPG engine."""
-__version__ = "1.0.9"
+__version__ = "1.0.10"

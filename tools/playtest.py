@@ -581,12 +581,44 @@ def scenario_succession():
     check("the world survives a change of protagonist", okay, report[-200:])
     s.close()
 
+
+# ============================================================ SCENARIO 12
+def scenario_hard_limits():
+    """Reckless actions happen, but luck cannot repeal physics or missing expertise."""
+    print("\n[limits] impossible, untrained, and lethal player choices")
+    s = Session("limits")
+    cases = [
+        ("I leap unaided from the flats onto a cloud-city", "physics", "lethal", "bodily"),
+        ("I breathe ash without a filter because I refuse the need for air", "physics", "lethal", "bodily"),
+        ("I stop the crawler by catching its tread in my bare hands", "ability", "lethal", "bodily"),
+        ("I reconstruct a sealed Guild process I was never taught", "knowledge", "severe", "social"),
+        ("I order a hostile city to surrender though nobody knows my name", "ability", "severe", "social"),
+    ]
+    for action, limit, risk, domain in cases:
+        result = s.api("turn", "--action", action, "--skill", "brawl", "--dc", "20",
+                       "--limit", limit, "--risk", risk, "--consequence", domain)
+        assessment = result.get("resolution", {}).get("attempt_assessment", {})
+        check(f"{limit} attempt remains an action", assessment.get("declared_action_allowed") is True,
+              str(result)[:160])
+        check(f"{limit} failure returns concrete stakes",
+              assessment.get("consequence", {}).get("domain") == domain, str(assessment)[:160])
+        if limit == "physics":
+            check("physical law survives the die roll", assessment.get("final_outcome") == "impossible",
+                  str(assessment))
+        if domain == "bodily":
+            check("bodily stakes demand anatomical resolution",
+                  "wound" in assessment.get("consequence", {}).get("required_followup", ""), "")
+    okay, report = s.audit()
+    check("the world survives reckless attempts", okay, report[-200:])
+    s.close()
+
 SCENARIOS = {
     "firefight": scenario_firefight, "journey": scenario_journey, "wounds": scenario_wound_arc,
     "boarding": scenario_boarding, "conscience": scenario_conscience,
     "continuity": scenario_scene_and_continuity, "expansion": scenario_expansion,
     "death": scenario_death, "narration": scenario_narration,
     "economy": scenario_economy, "succession": scenario_succession,
+    "limits": scenario_hard_limits,
 }
 
 only = None

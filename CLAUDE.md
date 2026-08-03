@@ -112,6 +112,13 @@ and in the database.
 5. **Narrate the result** in first person, present tense, sensory and specific.
 6. **Offer numbered options** and always allow free-form action.
 
+Never reject an action merely because it is reckless or strange. If the intended result
+exceeds the character, their knowledge, or physical law, call `turn` with `--limit ability`,
+`--limit knowledge`, or `--limit physics` and set an honest `--risk` and `--consequence`.
+The attempt occurs; the impossible result does not. A natural 20 is not magic. When the
+returned consequence requires bodily trauma, resolve it through `wound` or `shoot` before
+describing injury or death.
+
 ### Commands you will use constantly
 
 ```bash

@@ -54,6 +54,14 @@ consequential skill action earns individual experience; thresholds scale algorit
 and ranks have no ceiling. An unknown skill returns a ready Forge definition workflow so
 the narrative can expand the skill catalogue without silently canonising a typo.
 
+All actions may be attempted; outcomes are not guaranteed. For an action crossing a hard
+boundary, pass `turn --limit ability`, `--limit knowledge`, or `--limit physics`, together
+with `--risk routine|dangerous|severe|lethal` and an honest `--consequence` domain.
+Physical impossibility remains impossible even on a natural 20. The returned
+`attempt_assessment` preserves the attempt and scales the world's response. Serious bodily
+consequences require a real `wound` or `shoot`
+follow-up; never turn a consequence prompt into invented anatomy or arbitrary death.
+
 Use `map` before route travel: this world is mobile, so its canonical map is a route graph
 plus each city's current course rather than false fixed coordinates. Committed `travel`
 calls consume carried rations, water, filters, and owned-rig fuel. `shoot` returns an

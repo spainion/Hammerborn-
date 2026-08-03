@@ -180,15 +180,18 @@ def _first_person_packet(con, action: str, resolution: dict | None, progression=
     endings = {"critical": "It happens cleanly, faster than thought.",
                "success": "It works. I have the next second to live with it.",
                "failure": "It does not work. The lost second is already gone.",
-               "fumble": "It goes wrong in my hands."}
+               "fumble": "It goes wrong in my hands.",
+               "impossible": "I try. The world does not bend for me."}
     violent = any(word in text.lower() for word in
                   ("fight", "fire", "shoot", "stab", "strike", "kill", "blade", "gun", "wound", "hit"))
     stress = (one(con, "SELECT first_person FROM stress_responses WHERE id='tunnel_vision'")
               if violent else None)
+    assessment = (resolution or {}).get("attempt_assessment")
     return {"perspective": "first_person", "tense": "present", "player_action": action,
             "first_person": f"{first}. {endings.get(outcome, 'I wait for what follows.')}",
             "perceived_fact": stress["first_person"] if stress else None,
-            "mechanical_outcome": outcome, "experience": progression,
+            "mechanical_outcome": outcome, "attempt_assessment": assessment,
+            "experience": progression,
             "instruction": ("Continue in first-person present. Flat, exact, physical. Use one "
                             "bodily detail, never an external view, and never alter the roll."),
             "adapter": "This packet works with any LLM directly; no provider configuration is required."}
@@ -428,6 +431,59 @@ def cmd_clock(con, a):
          "opponent_aimed_shots": int(total // 2.5)})
 
 
+RISK_SEVERITY = {"routine": 0, "dangerous": 1, "severe": 2, "lethal": 3}
+
+
+def _attempt_consequence(*, outcome: str, margin: int, risk: str, consequence: str) -> dict:
+    """Translate failure into consequences without inventing anatomical results."""
+    base = RISK_SEVERITY[risk]
+    escalation = 1 if outcome in {"fumble", "impossible"} or margin <= -10 else 0
+    level = min(3, base + escalation) if outcome not in {"success", "critical"} else 0
+    labels = ("none", "setback", "serious", "potentially_fatal")
+    bodily = level >= 2 and consequence == "bodily"
+    packet = {
+        "risk": risk, "domain": consequence, "level": level, "severity": labels[level],
+        "action_still_attempted": True,
+        "world_response": (
+            "The attempt succeeds without an additional consequence." if level == 0 else
+            "The world takes time, position, equipment, or safety in payment." if level == 1 else
+            f"The failure has serious consequences in the {consequence} domain; resolve them explicitly."),
+        "immutable": "Failure is not inaction: preserve the attempt and its consequence.",
+    }
+    if bodily:
+        packet["required_followup"] = (
+            "Call `wa api wound --location <actual location> --mechanism <actual mechanism> --commit` "
+            "or the relevant `shoot` command; do not invent injury, survival, or death.")
+    if level == 3:
+        packet["mortality"] = "Death is possible if the resolved trauma or elapsed bleeding reaches it."
+    return packet
+
+
+def _constrain_attempt(*, limit: str, risk: str, consequence: str, rank: int,
+                       total: int, dc: int, die: int,
+                       rolled_outcome: str) -> tuple[str, dict]:
+    """Apply hard ceilings without forbidding the character from trying."""
+    reason = None
+    outcome = rolled_outcome
+    if limit == "physics":
+        outcome = "impossible"
+        reason = "The declared result violates the world's physical laws; luck cannot make it happen."
+    elif limit == "knowledge" and rank <= 0:
+        outcome = "fumble" if die == 1 else "failure"
+        reason = "The character lacks the trained knowledge needed to produce the declared result."
+    elif limit == "ability" and total < dc:
+        outcome = "fumble" if die == 1 or dc - total >= 10 else "failure"
+        reason = "The attempt exceeds this character's present ability under these conditions."
+    assessment = {
+        "limit": limit, "declared_action_allowed": True,
+        "declared_result_possible": limit != "physics", "reason": reason,
+        "rolled_outcome": rolled_outcome, "final_outcome": outcome,
+        "consequence": _attempt_consequence(
+            outcome=outcome, margin=total - dc, risk=risk, consequence=consequence),
+    }
+    return outcome, assessment
+
+
 def cmd_turn(con, a):
     """Resolve, narrate and optionally persist one player action end to end."""
     if a.advance_days < 0:
@@ -473,11 +529,16 @@ def cmd_turn(con, a):
         die = random.randint(1, 20)
         total = die + mod
         dc = a.dc if a.dc is not None else 11
-        outcome = ("critical" if die == 20 else "fumble" if die == 1
-                   else "success" if total >= dc else "failure")
+        rolled_outcome = ("critical" if die == 20 else "fumble" if die == 1
+                          else "success" if total >= dc else "failure")
+        outcome, assessment = _constrain_attempt(
+            limit=a.limit, risk=a.risk, consequence=a.consequence,
+            rank=sk["rank"], total=total, dc=dc,
+            die=die, rolled_outcome=rolled_outcome)
         result["resolution"] = {"skill": sk["id"], "die": die, "modifier": mod,
                                 "automatic_penalties": auto, "total": total, "dc": dc,
-                                "margin": total - dc, "outcome": outcome}
+                                "margin": total - dc, "outcome": outcome,
+                                "attempt_assessment": assessment}
         result["resolution"]["supporting_skills"] = support
         result["resolution"]["inferred_from_action"] = inferred
         result["resolution"]["identity_effects"] = identity
@@ -2113,6 +2174,12 @@ def main(argv=None):
     t.add_argument("--support", default="", help="comma-separated related skills bearing on the action")
     t.add_argument("--context", default="", help="comma-separated active context keys")
     t.add_argument("--attribute", help="attribute proposed when an unknown skill needs forging")
+    t.add_argument("--limit", choices=("none", "ability", "knowledge", "physics"), default="none",
+                   help="hard ceiling governing the result; the action is still attempted")
+    t.add_argument("--risk", choices=("routine", "dangerous", "severe", "lethal"),
+                   default="dangerous", help="stakes used to scale consequences on failure")
+    t.add_argument("--consequence", choices=("time", "position", "equipment", "social", "bodily"),
+                   default="position", help="what the world puts at risk if the action fails")
     t.add_argument("--advance-days", type=int, default=0); t.add_argument("--bleed", action="store_true")
     t.add_argument("--commit", action="store_true")
     pg = sub.add_parser("progression"); pg.add_argument("--limit", type=int, default=20)
