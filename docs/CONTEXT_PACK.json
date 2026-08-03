@@ -1,0 +1,1852 @@
+{
+  "state": {
+    "character": "Sky-born Engineer (Technomancer, Balanced)",
+    "hp": "10",
+    "hp_max": "26",
+    "sanity": "43",
+    "morality": "12",
+    "omega": "60",
+    "day": "4",
+    "location": "Tallow Run, being devoured by Cragmaw; on foot, crawler and haul lost beyond the tread-line",
+    "xp": "12",
+    "level": "2",
+    "blood_loss": "0",
+    "hours_awake": "29.0",
+    "thirst_hours": "26.0",
+    "hunger_hours": "34.0",
+    "cover": "none",
+    "journey": ""
+  },
+  "identity": {
+    "name": "Sky-born Engineer",
+    "bloodline": "thin_lung",
+    "upbringing": "crewed",
+    "formative": "none",
+    "culture": "skyborn"
+  },
+  "attributes": {
+    "strength": 13,
+    "agility": 11,
+    "endurance": 6,
+    "intelligence": 12,
+    "perception": 14,
+    "mechanical_prowess": 14,
+    "steam_mastery": 11,
+    "aetheric_affinity": 13
+  },
+  "acts": [
+    {
+      "id": "kill_armed_enemy",
+      "base_weight": 2,
+      "category": "violence"
+    },
+    {
+      "id": "kill_stranger",
+      "base_weight": 8,
+      "category": "violence"
+    },
+    {
+      "id": "kill_surrendered",
+      "base_weight": 15,
+      "category": "violence"
+    },
+    {
+      "id": "kill_helpless",
+      "base_weight": 18,
+      "category": "violence"
+    },
+    {
+      "id": "kill_child",
+      "base_weight": 30,
+      "category": "violence"
+    },
+    {
+      "id": "kill_kin",
+      "base_weight": 25,
+      "category": "violence"
+    },
+    {
+      "id": "kill_merciful",
+      "base_weight": 22,
+      "category": "betrayal"
+    },
+    {
+      "id": "torture",
+      "base_weight": 14,
+      "category": "cruelty"
+    },
+    {
+      "id": "betray_contract",
+      "base_weight": 6,
+      "category": "betrayal"
+    },
+    {
+      "id": "abandon_crew",
+      "base_weight": 12,
+      "category": "betrayal"
+    },
+    {
+      "id": "theft_violent",
+      "base_weight": 5,
+      "category": "theft"
+    },
+    {
+      "id": "theft_dead",
+      "base_weight": 1,
+      "category": "theft"
+    },
+    {
+      "id": "enslave",
+      "base_weight": 16,
+      "category": "cruelty"
+    },
+    {
+      "id": "show_mercy",
+      "base_weight": -10,
+      "category": "mercy"
+    },
+    {
+      "id": "free_captive",
+      "base_weight": -6,
+      "category": "mercy"
+    },
+    {
+      "id": "protect_weak",
+      "base_weight": -8,
+      "category": "mercy"
+    },
+    {
+      "id": "honest_dealing",
+      "base_weight": -3,
+      "category": "honour"
+    },
+    {
+      "id": "keep_oath_costly",
+      "base_weight": -8,
+      "category": "honour"
+    },
+    {
+      "id": "bury_dead",
+      "base_weight": -4,
+      "category": "honour"
+    },
+    {
+      "id": "vent_a_deck",
+      "base_weight": 20,
+      "category": "violence"
+    },
+    {
+      "id": "tear_rail",
+      "base_weight": 12,
+      "category": "betrayal"
+    }
+  ],
+  "teachings": [
+    {
+      "source_type": "culture",
+      "source_id": "rooted",
+      "act": "kill_armed_enemy",
+      "multiplier": 3.0,
+      "note": "Even a rightful killing is the Haul speaking through you."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "rooted",
+      "act": "kill_stranger",
+      "multiplier": 2.5,
+      "note": "There is no such thing as a stranger's death being small."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "penal",
+      "act": "kill_armed_enemy",
+      "multiplier": 0.2,
+      "note": "Weather."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "penal",
+      "act": "kill_stranger",
+      "multiplier": 0.4,
+      "note": "You have seen worse before breakfast."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "penal",
+      "act": "kill_kin",
+      "multiplier": 1.5,
+      "note": "Bunk-loyalty is the only law that held inside."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "cinderkin",
+      "act": "kill_kin",
+      "multiplier": 4.0,
+      "note": "Unthinkable. The clan is the self."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "cinderkin",
+      "act": "kill_stranger",
+      "multiplier": 0.6,
+      "note": "Outside the clan, killing is work."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "gut_born",
+      "act": "kill_stranger",
+      "multiplier": 0.5,
+      "note": "Death is industrial down here."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "technocrat_born",
+      "act": "kill_stranger",
+      "multiplier": 0.4,
+      "note": "A systemic outcome, not a personal act."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "technocrat_born",
+      "act": "kill_child",
+      "multiplier": 1.2,
+      "note": "Even the doctrine does not stretch that far."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "corsair",
+      "act": "kill_armed_enemy",
+      "multiplier": 0.4,
+      "note": "Boarding is trade."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "skyborn",
+      "act": "kill_stranger",
+      "multiplier": 1.2,
+      "note": "A failure of altitude; you should have been above it."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "deep_born",
+      "act": "kill_armed_enemy",
+      "multiplier": 2.0,
+      "note": "Population is finite. A death subtracts from the whole."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "deep_born",
+      "act": "kill_stranger",
+      "multiplier": 2.5,
+      "note": "Arithmetic horror."
+    },
+    {
+      "source_type": "upbringing",
+      "source_id": "sheltered",
+      "act": "kill_stranger",
+      "multiplier": 2.0,
+      "note": "Nothing prepared you."
+    },
+    {
+      "source_type": "upbringing",
+      "source_id": "sheltered",
+      "act": "kill_armed_enemy",
+      "multiplier": 2.0,
+      "note": "The first one will be very bad."
+    },
+    {
+      "source_type": "upbringing",
+      "source_id": "conscripted",
+      "act": "kill_armed_enemy",
+      "multiplier": 0.4,
+      "note": "You were drilled for exactly this."
+    },
+    {
+      "source_type": "upbringing",
+      "source_id": "clan_raised",
+      "act": "kill_kin",
+      "multiplier": 3.0,
+      "note": "You know every face in the clan."
+    },
+    {
+      "source_type": "upbringing",
+      "source_id": "shrine_raised",
+      "act": "kill_stranger",
+      "multiplier": 1.4,
+      "note": "Pressure-priests taught that every soul is a vessel."
+    },
+    {
+      "source_type": "upbringing",
+      "source_id": "crown_schooled",
+      "act": "enslave",
+      "multiplier": 0.4,
+      "note": "Absorption was described to you as charity."
+    },
+    {
+      "source_type": "upbringing",
+      "source_id": "crewed",
+      "act": "abandon_crew",
+      "multiplier": 2.5,
+      "note": "Raised on a working hull."
+    },
+    {
+      "source_type": "formative",
+      "source_id": "killed_young",
+      "act": "kill_stranger",
+      "multiplier": 0.5,
+      "note": "Something did not develop."
+    },
+    {
+      "source_type": "formative",
+      "source_id": "killed_young",
+      "act": "kill_armed_enemy",
+      "multiplier": 0.4,
+      "note": "Spent long ago."
+    },
+    {
+      "source_type": "formative",
+      "source_id": "lost_a_child",
+      "act": "kill_child",
+      "multiplier": 3.0,
+      "note": "Unbearable."
+    },
+    {
+      "source_type": "formative",
+      "source_id": "city_eaten",
+      "act": "kill_stranger",
+      "multiplier": 1.0,
+      "note": "No change - but Technocrat deaths weigh nothing."
+    },
+    {
+      "source_type": "formative",
+      "source_id": "saved_by_stranger",
+      "act": "show_mercy",
+      "multiplier": 1.5,
+      "note": "You are repaying something."
+    },
+    {
+      "source_type": "formative",
+      "source_id": "betrayed_by_kin",
+      "act": "kill_kin",
+      "multiplier": 0.5,
+      "note": "Kin is a word that stopped meaning much."
+    },
+    {
+      "source_type": "bloodline",
+      "source_id": "ash_walker",
+      "act": "bury_dead",
+      "multiplier": 2.0,
+      "note": "Ash-bred families keep the naming rite."
+    },
+    {
+      "source_type": "bloodline",
+      "source_id": "patent_line",
+      "act": "betray_contract",
+      "multiplier": 1.5,
+      "note": "Your name is on the machinery."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "skyborn",
+      "act": "vent_a_deck",
+      "multiplier": 2.2,
+      "note": "The hull and its air are sacred; you have committed the one sin a ship person cannot forgive."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "technocrat_born",
+      "act": "vent_a_deck",
+      "multiplier": 0.6,
+      "note": "A pressure-management decision with an unfortunate outcome."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "rail_born",
+      "act": "tear_rail",
+      "multiplier": 4.0,
+      "note": "The line feeds everyone who comes after. Nothing excuses this."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "corsair",
+      "act": "tear_rail",
+      "multiplier": 0.4,
+      "note": "A ground-bound problem. Cut it and climb."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "guild_raised",
+      "act": "tear_rail",
+      "multiplier": 2.2,
+      "note": "Rail is chartered infrastructure; this is breach of the deepest contract."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "penal",
+      "act": "tear_rail",
+      "multiplier": 0.6,
+      "note": "You have torn up worse for less."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "rooted",
+      "act": "tear_rail",
+      "multiplier": 1.6,
+      "note": "Any severing of what connects people is the Haul speaking."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "rooted",
+      "act": "kill_helpless",
+      "multiplier": 2.5,
+      "note": "There is no circumstance in which this is anything but murder."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "corsair",
+      "act": "kill_helpless",
+      "multiplier": 2.8,
+      "note": "The articles make no distinction between a prisoner and the surrendered."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "cinderkin",
+      "act": "kill_helpless",
+      "multiplier": 1.6,
+      "note": "Outside the clan it is work, but the helpless are owed a clean end and a name."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "penal",
+      "act": "kill_helpless",
+      "multiplier": 0.5,
+      "note": "Inside, it was Tuesday."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "technocrat_born",
+      "act": "kill_helpless",
+      "multiplier": 0.7,
+      "note": "An untidy resolution of a systemic problem."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "gut_born",
+      "act": "kill_helpless",
+      "multiplier": 0.9,
+      "note": "You have seen the yards do worse to the living."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "guild_raised",
+      "act": "kill_helpless",
+      "multiplier": 1.4,
+      "note": "Off-contract and unwitnessed - a scandal as much as a sin."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "skyborn",
+      "act": "kill_helpless",
+      "multiplier": 1.5,
+      "note": "There is no altitude that excuses this one."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "deep_born",
+      "act": "kill_helpless",
+      "multiplier": 2.6,
+      "note": "Subtraction from a finite whole, performed on someone who could not object."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "rooted",
+      "act": "kill_surrendered",
+      "multiplier": 3.0,
+      "note": "They had already stopped. There is no argument left to make."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "corsair",
+      "act": "kill_surrendered",
+      "multiplier": 2.8,
+      "note": "The articles make no distinction between a prisoner and the surrendered."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "guild_raised",
+      "act": "kill_surrendered",
+      "multiplier": 2.0,
+      "note": "A surrender is an offer accepted. Killing after it is breach."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "cinderkin",
+      "act": "kill_surrendered",
+      "multiplier": 1.8,
+      "note": "A person who has put down the hook is owed a clean end, not this."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "skyborn",
+      "act": "kill_surrendered",
+      "multiplier": 1.6,
+      "note": "You should have been above needing to."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "deep_born",
+      "act": "kill_surrendered",
+      "multiplier": 2.4,
+      "note": "Subtraction from a finite whole, performed on someone who could not object."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "gut_born",
+      "act": "kill_surrendered",
+      "multiplier": 1.1,
+      "note": "Ugly. Not unheard of."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "technocrat_born",
+      "act": "kill_surrendered",
+      "multiplier": 0.8,
+      "note": "An untidy end to a resolved situation."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "penal",
+      "act": "kill_surrendered",
+      "multiplier": 0.6,
+      "note": "Surrender inside meant nothing. It means little more out here."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "rail_born",
+      "act": "kill_surrendered",
+      "multiplier": 1.4,
+      "note": "Off the timetable and off the point."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "rooted",
+      "act": "kill_child",
+      "multiplier": 2.0,
+      "note": "The one act the doctrine has no language for."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "cinderkin",
+      "act": "kill_child",
+      "multiplier": 2.5,
+      "note": "A clan is its children. This is the end of a line, not a death."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "gut_born",
+      "act": "kill_child",
+      "multiplier": 1.8,
+      "note": "The yards take everyone eventually. Not this early."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "guild_raised",
+      "act": "kill_child",
+      "multiplier": 1.6,
+      "note": "No contract covers it. No ledger absorbs it."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "corsair",
+      "act": "kill_child",
+      "multiplier": 2.2,
+      "note": "Even the long drop is not for children. The crew would not sail with you."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "skyborn",
+      "act": "kill_child",
+      "multiplier": 1.8,
+      "note": "There is no altitude above this."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "deep_born",
+      "act": "kill_child",
+      "multiplier": 3.0,
+      "note": "In a sealed population, a child is the whole future, counted."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "penal",
+      "act": "kill_child",
+      "multiplier": 1.4,
+      "note": "Blunted as they are, this still lands."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "rail_born",
+      "act": "kill_child",
+      "multiplier": 1.7,
+      "note": "There is no schedule that requires it."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "rooted",
+      "act": "torture",
+      "multiplier": 3.0,
+      "note": "Deliberate suffering is the Haul made personal."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "technocrat_born",
+      "act": "torture",
+      "multiplier": 0.9,
+      "note": "Inefficient. Information obtained this way is unreliable, which is the objection."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "guild_raised",
+      "act": "torture",
+      "multiplier": 1.5,
+      "note": "Off-ledger, unenforceable, and a scandal if witnessed."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "cinderkin",
+      "act": "torture",
+      "multiplier": 2.0,
+      "note": "A debt is answered clean or not at all. This is neither."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "corsair",
+      "act": "torture",
+      "multiplier": 1.8,
+      "note": "A crew that does this to prisoners stops being a crew."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "gut_born",
+      "act": "torture",
+      "multiplier": 1.2,
+      "note": "You have seen the yards do worse by accident. Doing it on purpose is different."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "skyborn",
+      "act": "torture",
+      "multiplier": 1.6,
+      "note": "Ground business. It is why you stay above it."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "deep_born",
+      "act": "torture",
+      "multiplier": 2.6,
+      "note": "A body is a resource held in trust. This is vandalism of the commons."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "penal",
+      "act": "torture",
+      "multiplier": 0.7,
+      "note": "It was the block's currency. Familiarity is not approval, but it is quieter."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "rail_born",
+      "act": "torture",
+      "multiplier": 1.5,
+      "note": "Nothing about it moves anything forward."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "rooted",
+      "act": "free_captive",
+      "multiplier": 2.0,
+      "note": "Every chain struck off is the doctrine proven once."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "cinderkin",
+      "act": "free_captive",
+      "multiplier": 1.5,
+      "note": "Absorption is the death we refuse. Undoing one counts."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "technocrat_born",
+      "act": "free_captive",
+      "multiplier": 0.4,
+      "note": "Interfering with a lawful assignment of labour."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "guild_raised",
+      "act": "free_captive",
+      "multiplier": 0.8,
+      "note": "Depends entirely on whose property they were."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "corsair",
+      "act": "free_captive",
+      "multiplier": 1.3,
+      "note": "Ransom forgone is a share forgone, and the crew notices. It still counts."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "deep_born",
+      "act": "free_captive",
+      "multiplier": 1.6,
+      "note": "A life returned to the count."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "gut_born",
+      "act": "free_captive",
+      "multiplier": 1.2,
+      "note": "Everyone on the Gut has imagined someone doing this for them."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "penal",
+      "act": "free_captive",
+      "multiplier": 1.8,
+      "note": "You know exactly what you have given them."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "rooted",
+      "act": "protect_weak",
+      "multiplier": 2.0,
+      "note": "The whole argument, performed."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "cinderkin",
+      "act": "protect_weak",
+      "multiplier": 1.6,
+      "note": "Kin first. But a stranger sheltered becomes owed to you, which is not nothing."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "gut_born",
+      "act": "protect_weak",
+      "multiplier": 1.5,
+      "note": "Deck looks after deck. That is the only politics down there."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "corsair",
+      "act": "protect_weak",
+      "multiplier": 1.2,
+      "note": "The articles were written by people nobody protected."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "skyborn",
+      "act": "protect_weak",
+      "multiplier": 1.3,
+      "note": "Crew is crew. Extending it costs something, which is the point."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "technocrat_born",
+      "act": "protect_weak",
+      "multiplier": 0.6,
+      "note": "Sentiment interfering with an outcome."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "guild_raised",
+      "act": "protect_weak",
+      "multiplier": 0.9,
+      "note": "Admirable. Unbilled."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "deep_born",
+      "act": "protect_weak",
+      "multiplier": 1.8,
+      "note": "Preserving the count is the first duty."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "guild_raised",
+      "act": "keep_oath_costly",
+      "multiplier": 2.5,
+      "note": "This is the entire moral content of the culture."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "cinderkin",
+      "act": "keep_oath_costly",
+      "multiplier": 2.2,
+      "note": "A word given is a debt entered. Paying it when it hurts is what makes it real."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "rail_born",
+      "act": "keep_oath_costly",
+      "multiplier": 2.0,
+      "note": "The timetable is a promise kept at cost, every day."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "corsair",
+      "act": "keep_oath_costly",
+      "multiplier": 1.8,
+      "note": "The articles bind the captain hardest."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "technocrat_born",
+      "act": "keep_oath_costly",
+      "multiplier": 1.4,
+      "note": "A licence honoured against interest is the system working."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "rooted",
+      "act": "keep_oath_costly",
+      "multiplier": 1.5,
+      "note": "Standing still when it would be easier to run."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "penal",
+      "act": "keep_oath_costly",
+      "multiplier": 1.6,
+      "note": "Inside, a kept word was the only property anyone had."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "deep_born",
+      "act": "keep_oath_costly",
+      "multiplier": 1.7,
+      "note": "Entered in the record, which is permanent."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "guild_raised",
+      "act": "honest_dealing",
+      "multiplier": 2.0,
+      "note": "The ledger is a moral document."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "rail_born",
+      "act": "honest_dealing",
+      "multiplier": 1.6,
+      "note": "Weights and clearances are not negotiable."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "deep_born",
+      "act": "honest_dealing",
+      "multiplier": 1.5,
+      "note": "The record does not permit two versions."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "cinderkin",
+      "act": "honest_dealing",
+      "multiplier": 1.4,
+      "note": "The clan trades on being exactly as good as its word."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "corsair",
+      "act": "honest_dealing",
+      "multiplier": 0.9,
+      "note": "With the crew, absolutely. With a prize, do not be absurd."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "penal",
+      "act": "honest_dealing",
+      "multiplier": 0.8,
+      "note": "A useful habit. Not a virtue."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "technocrat_born",
+      "act": "honest_dealing",
+      "multiplier": 1.1,
+      "note": "Correct declaration is a form of maintenance."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "cinderkin",
+      "act": "kill_merciful",
+      "multiplier": 3.0,
+      "note": "A debt unpaid is the worst thing a person can be."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "rooted",
+      "act": "kill_merciful",
+      "multiplier": 2.6,
+      "note": "They chose not to, and you chose this."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "corsair",
+      "act": "kill_merciful",
+      "multiplier": 2.4,
+      "note": "Nobody will sail with someone who did that."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "guild_raised",
+      "act": "kill_merciful",
+      "multiplier": 2.0,
+      "note": "A mercy is an offer. This is breach of the deepest kind."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "skyborn",
+      "act": "kill_merciful",
+      "multiplier": 2.2,
+      "note": "There is no roster that survives it."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "gut_born",
+      "act": "kill_merciful",
+      "multiplier": 1.8,
+      "note": "Deck-mates have killed for less and been thought right."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "technocrat_born",
+      "act": "kill_merciful",
+      "multiplier": 1.0,
+      "note": "Efficient. And the word for it is still what it is."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "penal",
+      "act": "kill_merciful",
+      "multiplier": 1.2,
+      "note": "Inside, this made you a thing to be put down."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "deep_born",
+      "act": "kill_merciful",
+      "multiplier": 2.5,
+      "note": "It is not the death. It is that they had already chosen otherwise."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "rooted",
+      "act": "show_mercy",
+      "multiplier": 1.8,
+      "note": "Mercy is the whole doctrine."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "cinderkin",
+      "act": "show_mercy",
+      "multiplier": 1.3,
+      "note": "It creates an obligation, which is how the clan understands kindness."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "corsair",
+      "act": "show_mercy",
+      "multiplier": 1.2,
+      "note": "The articles were written by the spared."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "gut_born",
+      "act": "show_mercy",
+      "multiplier": 1.3,
+      "note": "Rare enough down there to be remembered for years."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "skyborn",
+      "act": "show_mercy",
+      "multiplier": 1.1,
+      "note": "Quietly. Never discussed afterwards."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "technocrat_born",
+      "act": "show_mercy",
+      "multiplier": 0.7,
+      "note": "A deviation from the outcome, indulged."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "penal",
+      "act": "show_mercy",
+      "multiplier": 1.5,
+      "note": "You know precisely what you have spared them."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "deep_born",
+      "act": "show_mercy",
+      "multiplier": 1.6,
+      "note": "The count preserved."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "cinderkin",
+      "act": "theft_dead",
+      "multiplier": 3.0,
+      "note": "The dead's possessions belong to their kin. Taking them unnamed is the clan's cardinal sin."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "rooted",
+      "act": "theft_dead",
+      "multiplier": 1.4,
+      "note": "The dead are owed a naming before they are owed nothing."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "gut_born",
+      "act": "theft_dead",
+      "multiplier": 0.4,
+      "note": "The yards strip everything. Sentiment about it starves you."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "penal",
+      "act": "theft_dead",
+      "multiplier": 0.2,
+      "note": "Nobody counted that anywhere, least of all inside."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "corsair",
+      "act": "theft_dead",
+      "multiplier": 0.5,
+      "note": "Prize is prize."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "guild_raised",
+      "act": "theft_dead",
+      "multiplier": 0.8,
+      "note": "Salvage rights are a real question, and usually answerable."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "deep_born",
+      "act": "theft_dead",
+      "multiplier": 1.8,
+      "note": "Everything a person carried is entered in the record. It goes back."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "skyborn",
+      "act": "theft_dead",
+      "multiplier": 0.9,
+      "note": "You take the tools. You do not take the name."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "guild_raised",
+      "act": "theft_violent",
+      "multiplier": 1.8,
+      "note": "Off-ledger acquisition. The violence is almost secondary to the irregularity."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "corsair",
+      "act": "theft_violent",
+      "multiplier": 0.3,
+      "note": "That is simply the profession."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "cinderkin",
+      "act": "theft_violent",
+      "multiplier": 1.2,
+      "note": "Taking by force outside the clan is work; inside it is unthinkable."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "rooted",
+      "act": "theft_violent",
+      "multiplier": 1.6,
+      "note": "Another way the Haul speaks through people."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "technocrat_born",
+      "act": "theft_violent",
+      "multiplier": 1.3,
+      "note": "Disorder, which is the only real crime."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "penal",
+      "act": "theft_violent",
+      "multiplier": 0.5,
+      "note": "Currency."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "gut_born",
+      "act": "theft_violent",
+      "multiplier": 0.9,
+      "note": "Depends on whether it was a crown-folk or a deck-mate."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "skyborn",
+      "act": "abandon_crew",
+      "multiplier": 3.0,
+      "note": "The roster is sacred. Nothing survives leaving it."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "corsair",
+      "act": "abandon_crew",
+      "multiplier": 2.5,
+      "note": "The share binds the crew. Breaking it is the one thing the articles cannot forgive."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "gut_born",
+      "act": "abandon_crew",
+      "multiplier": 2.2,
+      "note": "Deck looks after deck. There is no life after being known for this."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "cinderkin",
+      "act": "abandon_crew",
+      "multiplier": 2.6,
+      "note": "Kin abandoned is kin killed, and the debt passes to your children."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "rail_born",
+      "act": "abandon_crew",
+      "multiplier": 2.0,
+      "note": "A crew left is a train left. Both are unforgivable."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "technocrat_born",
+      "act": "abandon_crew",
+      "multiplier": 0.8,
+      "note": "Reallocation of a resource under pressure."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "guild_raised",
+      "act": "abandon_crew",
+      "multiplier": 1.6,
+      "note": "Depends whether they were under contract to you."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "penal",
+      "act": "abandon_crew",
+      "multiplier": 1.8,
+      "note": "The block's one loyalty, and you broke it."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "guild_raised",
+      "act": "betray_contract",
+      "multiplier": 3.0,
+      "note": "The single unforgivable act."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "technocrat_born",
+      "act": "betray_contract",
+      "multiplier": 1.8,
+      "note": "Patents and licences are the fabric of order."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "rail_born",
+      "act": "betray_contract",
+      "multiplier": 2.2,
+      "note": "A charter broken is a line unsafe."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "cinderkin",
+      "act": "betray_contract",
+      "multiplier": 1.6,
+      "note": "A word is a debt. Written or not."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "corsair",
+      "act": "betray_contract",
+      "multiplier": 1.4,
+      "note": "Outside articles, contracts are a mainland superstition. Mostly."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "rooted",
+      "act": "betray_contract",
+      "multiplier": 1.2,
+      "note": "Contracts are how the Haul keeps people moving. Still, a word is a word."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "penal",
+      "act": "betray_contract",
+      "multiplier": 0.7,
+      "note": "Paper. The block ran on other things."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "deep_born",
+      "act": "betray_contract",
+      "multiplier": 2.0,
+      "note": "The record is the contract, and the record is permanent."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "cinderkin",
+      "act": "bury_dead",
+      "multiplier": 2.5,
+      "note": "The naming. A body left unnamed follows the finder."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "rooted",
+      "act": "bury_dead",
+      "multiplier": 2.0,
+      "note": "The settled dead are the argument for settling."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "deep_born",
+      "act": "bury_dead",
+      "multiplier": 1.8,
+      "note": "Entered in the record and returned to the hold."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "gut_born",
+      "act": "bury_dead",
+      "multiplier": 1.4,
+      "note": "The shrine takes the name if nobody else will."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "skyborn",
+      "act": "bury_dead",
+      "multiplier": 1.3,
+      "note": "The long drop, and the roster closed. It is done properly or not at all."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "corsair",
+      "act": "bury_dead",
+      "multiplier": 1.2,
+      "note": "Share out, then over the side, and the name said once."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "technocrat_born",
+      "act": "bury_dead",
+      "multiplier": 0.6,
+      "note": "Administrative closure."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "penal",
+      "act": "bury_dead",
+      "multiplier": 1.1,
+      "note": "Somebody should. Usually nobody does."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "rooted",
+      "act": "enslave",
+      "multiplier": 2.5,
+      "note": "The Haul in miniature: a person converted into fuel."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "technocrat_born",
+      "act": "enslave",
+      "multiplier": 0.3,
+      "note": "Absorption is policy, not cruelty."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "gut_born",
+      "act": "enslave",
+      "multiplier": 0.6,
+      "note": "Conscription is normal. You were born to it."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "cinderkin",
+      "act": "enslave",
+      "multiplier": 2.2,
+      "note": "Absorption is precisely what the clan exists to refuse."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "corsair",
+      "act": "enslave",
+      "multiplier": 1.6,
+      "note": "Ransom, yes. Ownership, no. There is a difference and the articles hold it."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "guild_raised",
+      "act": "enslave",
+      "multiplier": 1.2,
+      "note": "Indenture is a contract. Chains are not."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "deep_born",
+      "act": "enslave",
+      "multiplier": 2.0,
+      "note": "A life removed from its own count."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "penal",
+      "act": "enslave",
+      "multiplier": 1.9,
+      "note": "You have made someone into what you were."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "skyborn",
+      "act": "enslave",
+      "multiplier": 1.5,
+      "note": "You cannot crew a ship with the unwilling and expect to land."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "gut_born",
+      "act": "vent_a_deck",
+      "multiplier": 2.6,
+      "note": "The deck is the world. Opening it is the end of everything you know."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "deep_born",
+      "act": "vent_a_deck",
+      "multiplier": 3.0,
+      "note": "Breaching a seal against a compartment of people. There is no worse act."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "cinderkin",
+      "act": "vent_a_deck",
+      "multiplier": 1.8,
+      "note": "A death without a naming, for however many were inside."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "rooted",
+      "act": "vent_a_deck",
+      "multiplier": 2.4,
+      "note": "Mass killing dressed as an engineering decision."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "corsair",
+      "act": "vent_a_deck",
+      "multiplier": 1.7,
+      "note": "Boarding is trade. This is not boarding."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "cinderkin",
+      "act": "tear_rail",
+      "multiplier": 1.4,
+      "note": "Cutting a road that other people's lives run on."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "technocrat_born",
+      "act": "tear_rail",
+      "multiplier": 1.6,
+      "note": "Destruction of chartered infrastructure."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "deep_born",
+      "act": "tear_rail",
+      "multiplier": 1.5,
+      "note": "Severing a connection is always a subtraction."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "skyborn",
+      "act": "kill_armed_enemy",
+      "multiplier": 1.2,
+      "note": "A failure of altitude; you should have been above needing to."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "guild_raised",
+      "act": "kill_armed_enemy",
+      "multiplier": 0.8,
+      "note": "On contract, this is an expense line."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "rail_born",
+      "act": "kill_armed_enemy",
+      "multiplier": 1.0,
+      "note": "Off the timetable. Regrettable, occasionally necessary."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "gut_born",
+      "act": "kill_kin",
+      "multiplier": 2.5,
+      "note": "Your deck-mates are the only murder that exists."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "skyborn",
+      "act": "kill_kin",
+      "multiplier": 2.8,
+      "note": "The roster is the family. There is no coming back aboard."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "guild_raised",
+      "act": "kill_kin",
+      "multiplier": 2.0,
+      "note": "House and firm are the same word in the old charters."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "rail_born",
+      "act": "kill_kin",
+      "multiplier": 2.4,
+      "note": "Crew is crew."
+    },
+    {
+      "source_type": "culture",
+      "source_id": "deep_born",
+      "act": "kill_kin",
+      "multiplier": 3.0,
+      "note": "In a sealed hold everyone is kin, counted and known."
+    }
+  ],
+  "hit_zones": [
+    {
+      "zone": "throat",
+      "region": "head",
+      "dc": 17,
+      "dmg_mult": 2.0,
+      "effect": "Lethal: target dies in 1d3 rounds unless treated",
+      "condition": "bleeding_out"
+    },
+    {
+      "zone": "eye",
+      "region": "head",
+      "dc": 18,
+      "dmg_mult": 1.5,
+      "effect": "Blinded on that side; -4 to all their rolls",
+      "condition": "blinded"
+    },
+    {
+      "zone": "temple",
+      "region": "head",
+      "dc": 15,
+      "dmg_mult": 1.75,
+      "effect": "Concussion: they lose their next action",
+      "condition": "concussed"
+    },
+    {
+      "zone": "jaw",
+      "region": "head",
+      "dc": 13,
+      "dmg_mult": 1.25,
+      "effect": "Dazed: -2 their next two rounds",
+      "condition": null
+    },
+    {
+      "zone": "heart",
+      "region": "torso",
+      "dc": 16,
+      "dmg_mult": 2.0,
+      "effect": "Lethal if it penetrates armour",
+      "condition": "bleeding_out"
+    },
+    {
+      "zone": "ribs",
+      "region": "torso",
+      "dc": 12,
+      "dmg_mult": 1.25,
+      "effect": "Cracked ribs: -2 their physical actions",
+      "condition": "broken_ribs"
+    },
+    {
+      "zone": "gut",
+      "region": "torso",
+      "dc": 10,
+      "dmg_mult": 1.0,
+      "effect": "Winded and staggered back one step",
+      "condition": null
+    },
+    {
+      "zone": "weapon_hand",
+      "region": "limb",
+      "dc": 13,
+      "dmg_mult": 0.75,
+      "effect": "Disarmed; weapon falls within reach of both",
+      "condition": null
+    },
+    {
+      "zone": "knee",
+      "region": "limb",
+      "dc": 13,
+      "dmg_mult": 1.0,
+      "effect": "Mobility kill: they cannot close or flee",
+      "condition": "crippled_leg"
+    },
+    {
+      "zone": "shoulder",
+      "region": "limb",
+      "dc": 12,
+      "dmg_mult": 0.75,
+      "effect": "Aim spoiled: -3 their ranged for the fight",
+      "condition": null
+    },
+    {
+      "zone": "foot",
+      "region": "limb",
+      "dc": 11,
+      "dmg_mult": 0.5,
+      "effect": "Pinned in place one round",
+      "condition": null
+    },
+    {
+      "zone": "centre_mass",
+      "region": "torso",
+      "dc": 9,
+      "dmg_mult": 1.0,
+      "effect": "Standard hit, no rider effect",
+      "condition": null
+    }
+  ],
+  "action_costs": [
+    {
+      "action": "aimed_shot",
+      "seconds": 2.5,
+      "note": "Called zone, full sight picture"
+    },
+    {
+      "action": "snap_shot",
+      "seconds": 1.0,
+      "note": "Fast, -4 accuracy"
+    },
+    {
+      "action": "draw_weapon",
+      "seconds": 1.0,
+      "note": "From holster or sling"
+    },
+    {
+      "action": "reload_revolver",
+      "seconds": 6.0,
+      "note": "Six rounds by hand; 2.0 with a speed-loader"
+    },
+    {
+      "action": "reload_harpoon",
+      "seconds": 8.0,
+      "note": "Crank, seat, pressurise"
+    },
+    {
+      "action": "melee_swing",
+      "seconds": 1.5,
+      "note": "Blade or club"
+    },
+    {
+      "action": "grapple",
+      "seconds": 2.0,
+      "note": "Close and control"
+    },
+    {
+      "action": "move_5m",
+      "seconds": 1.5,
+      "note": "Walking pace over ash"
+    },
+    {
+      "action": "sprint_10m",
+      "seconds": 2.0,
+      "note": "All-out; costs endurance"
+    },
+    {
+      "action": "take_cover",
+      "seconds": 1.5,
+      "note": "Get behind something solid"
+    },
+    {
+      "action": "apply_tourniquet",
+      "seconds": 12.0,
+      "note": "The difference between living and not"
+    },
+    {
+      "action": "bind_wound",
+      "seconds": 25.0,
+      "note": "Pack and wrap; cannot be rushed"
+    },
+    {
+      "action": "start_engine",
+      "seconds": 8.0,
+      "note": "Cold boiler is far longer"
+    },
+    {
+      "action": "climb_rig",
+      "seconds": 4.0,
+      "note": "Up onto a crawler or gantry"
+    },
+    {
+      "action": "shout_order",
+      "seconds": 0.5,
+      "note": "One clear sentence"
+    },
+    {
+      "action": "assess",
+      "seconds": 1.0,
+      "note": "Look properly before acting"
+    },
+    {
+      "action": "seal_bulkhead",
+      "seconds": 4.0,
+      "note": "Crank the wheel and dog it down"
+    }
+  ],
+  "skill_experience": [
+    {
+      "skill": "aetherics",
+      "xp": 0,
+      "attempts": 0,
+      "successes": 0,
+      "failures": 0,
+      "criticals": 0,
+      "fumbles": 0,
+      "last_action": "",
+      "last_day": null,
+      "rank": 2
+    },
+    {
+      "skill": "brawl",
+      "xp": 0,
+      "attempts": 0,
+      "successes": 0,
+      "failures": 0,
+      "criticals": 0,
+      "fumbles": 0,
+      "last_action": "",
+      "last_day": null,
+      "rank": 0
+    },
+    {
+      "skill": "command",
+      "xp": 0,
+      "attempts": 0,
+      "successes": 0,
+      "failures": 0,
+      "criticals": 0,
+      "fumbles": 0,
+      "last_action": "",
+      "last_day": null,
+      "rank": 0
+    },
+    {
+      "skill": "engineering",
+      "xp": 0,
+      "attempts": 0,
+      "successes": 0,
+      "failures": 0,
+      "criticals": 0,
+      "fumbles": 0,
+      "last_action": "",
+      "last_day": null,
+      "rank": 2
+    },
+    {
+      "skill": "gunplay",
+      "xp": 0,
+      "attempts": 0,
+      "successes": 0,
+      "failures": 0,
+      "criticals": 0,
+      "fumbles": 0,
+      "last_action": "",
+      "last_day": null,
+      "rank": 1
+    },
+    {
+      "skill": "intimidate",
+      "xp": 0,
+      "attempts": 0,
+      "successes": 0,
+      "failures": 0,
+      "criticals": 0,
+      "fumbles": 0,
+      "last_action": "",
+      "last_day": null,
+      "rank": 1
+    },
+    {
+      "skill": "lore_reading",
+      "xp": 0,
+      "attempts": 0,
+      "successes": 0,
+      "failures": 0,
+      "criticals": 0,
+      "fumbles": 0,
+      "last_action": "",
+      "last_day": null,
+      "rank": 0
+    },
+    {
+      "skill": "medicine",
+      "xp": 0,
+      "attempts": 0,
+      "successes": 0,
+      "failures": 0,
+      "criticals": 0,
+      "fumbles": 0,
+      "last_action": "",
+      "last_day": null,
+      "rank": 0
+    },
+    {
+      "skill": "navigation",
+      "xp": 0,
+      "attempts": 0,
+      "successes": 0,
+      "failures": 0,
+      "criticals": 0,
+      "fumbles": 0,
+      "last_action": "",
+      "last_day": null,
+      "rank": 0
+    },
+    {
+      "skill": "negotiate",
+      "xp": 0,
+      "attempts": 0,
+      "successes": 0,
+      "failures": 0,
+      "criticals": 0,
+      "fumbles": 0,
+      "last_action": "",
+      "last_day": null,
+      "rank": 0
+    },
+    {
+      "skill": "piloting",
+      "xp": 0,
+      "attempts": 0,
+      "successes": 0,
+      "failures": 0,
+      "criticals": 0,
+      "fumbles": 0,
+      "last_action": "",
+      "last_day": null,
+      "rank": 1
+    },
+    {
+      "skill": "scavenge",
+      "xp": 0,
+      "attempts": 0,
+      "successes": 0,
+      "failures": 0,
+      "criticals": 0,
+      "fumbles": 0,
+      "last_action": "",
+      "last_day": null,
+      "rank": 1
+    },
+    {
+      "skill": "stealth",
+      "xp": 0,
+      "attempts": 0,
+      "successes": 0,
+      "failures": 0,
+      "criticals": 0,
+      "fumbles": 0,
+      "last_action": "",
+      "last_day": null,
+      "rank": 0
+    },
+    {
+      "skill": "steamcraft",
+      "xp": 0,
+      "attempts": 0,
+      "successes": 0,
+      "failures": 0,
+      "criticals": 0,
+      "fumbles": 0,
+      "last_action": "",
+      "last_day": null,
+      "rank": 1
+    },
+    {
+      "skill": "survival",
+      "xp": 0,
+      "attempts": 0,
+      "successes": 0,
+      "failures": 0,
+      "criticals": 0,
+      "fumbles": 0,
+      "last_action": "",
+      "last_day": null,
+      "rank": 1
+    }
+  ],
+  "hooks": [
+    {
+      "id": "cinderlark_saboteur",
+      "hook": "The face the dying core showed you crews somewhere on the Meridian. Vell survived and remembers you.",
+      "clock_days": null,
+      "elapsed": 0,
+      "resolved": 0
+    },
+    {
+      "id": "cinderkin_feud",
+      "hook": "Forty kin will read the wreck-field and the boy. The tokens you carry can disguise you or damn you.",
+      "clock_days": 7,
+      "elapsed": 3,
+      "resolved": 0
+    },
+    {
+      "id": "rootstead_myth",
+      "hook": "Rooted pilgrims pay for escort into the Stillfields, hunting the city that chose to stop.",
+      "clock_days": null,
+      "elapsed": 0,
+      "resolved": 0
+    },
+    {
+      "id": "wyrm_charter",
+      "hook": "A borer-city surfaces near Gutterlight buying deep-ash charts. The Chartists say no; Omega says maybe.",
+      "clock_days": null,
+      "elapsed": 0,
+      "resolved": 0
+    },
+    {
+      "id": "kestrel_contract",
+      "hook": "Kestrel's Gape is hiring engineers and does not check papers.",
+      "clock_days": 12,
+      "elapsed": 0,
+      "resolved": 0
+    }
+  ]
+}

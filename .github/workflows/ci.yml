@@ -1,0 +1,42 @@
+name: verify
+
+on: [push, pull_request]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Build database from canonical dump
+        run: python3 db/build.py --from-dump
+      - name: Integrity audit
+        run: python3 wa audit
+      - name: Supernatural and contradiction scan
+        run: python3 wa scan
+      - name: JSON API responds
+        run: python3 wa api state > /dev/null && python3 wa api schema > /dev/null
+      - name: Context pack generates
+        run: python3 wa context
+      - name: Forge introspection and gap detection
+        run: python3 wa api forge describe > /dev/null && python3 wa api forge suggest > /dev/null
+      - name: Smoke and fuzz sweep
+        run: python3 tools/smoke.py
+      - name: Stress, concurrency and rebuild checks
+        run: python3 tools/stress.py
+      - name: Migrations build a valid world from scratch
+        run: |
+          WANDERING_AGE_DB="${RUNNER_TEMP}/fresh.db" python3 db/build.py
+          WANDERING_AGE_DB="${RUNNER_TEMP}/fresh.db" python3 wa audit
+      - name: Domain coverage
+        run: python3 wa gaps
+      - name: Property-based invariants
+        run: python3 wa invariants --runs 60
+      - name: Gameplay simulation
+        run: python3 wa playtest
+      - name: Parallel long-campaign soak
+        run: python3 tools/campaign_soak.py --campaigns 4 --cycles 12
+      - name: Test suite
+        run: python3 tests/test_world.py
