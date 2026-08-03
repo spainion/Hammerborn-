@@ -1309,6 +1309,61 @@ def test_encyclopedia_indexes_every_registry_table():
     assert "registry-search" in book and "@media print" in book
 
 
+def test_living_society_covers_ownership_families_politics_and_new_city_types():
+    con = __import__("sqlite3").connect(os.path.join(ROOT, "db", "wandering_age.db"))
+    assert con.execute("SELECT COUNT(*) FROM properties").fetchone()[0] >= 4
+    assert con.execute("SELECT SUM(children) FROM households").fetchone()[0] >= 10
+    assert con.execute("SELECT COUNT(*) FROM businesses").fetchone()[0] >= 4
+    assert con.execute("SELECT COUNT(*) FROM political_bodies").fetchone()[0] >= 4
+    assert con.execute("SELECT COUNT(*) FROM social_groups").fetchone()[0] >= 4
+    families = {row[0] for row in con.execute(
+        "SELECT type_id FROM taxonomy WHERE domain='locomotion'")}
+    assert {"caravan", "raft", "cable"} <= families
+    assert con.execute("SELECT COUNT(*) FROM cities WHERE family IN ('caravan','raft','cable')").fetchone()[0] == 3
+    con.close()
+
+
+def test_society_evolves_during_real_elapsed_time_and_npcs_develop():
+    with tempfile.TemporaryDirectory() as tmp:
+        db = os.path.join(tmp, "society.db")
+        shutil.copy(os.path.join(ROOT, "db", "wandering_age.db"), db)
+        env = dict(os.environ, WANDERING_AGE_DB=db)
+        proc = subprocess.run(
+            [sys.executable, os.path.join(ROOT, "wa"), "api", "elapse",
+             "--hours", "192", "--commit"], cwd=ROOT, env=env,
+            capture_output=True, text=True)
+        elapsed = json.loads(proc.stdout)
+        assert proc.returncode == 0 and len(elapsed["society_events"]) >= 8
+        assert {event["domain"] for event in elapsed["society_events"]} >= {
+            "politics", "family", "development"}
+        con = __import__("sqlite3").connect(db)
+        assert con.execute("SELECT COUNT(*) FROM world_pulses").fetchone()[0] == len(elapsed["society_events"])
+        assert con.execute("SELECT COUNT(*) FROM npc_development WHERE last_change_day>1").fetchone()[0] >= 2
+        con.close()
+
+
+def test_property_transfer_is_previewable_and_persists_a_claim_basis():
+    with tempfile.TemporaryDirectory() as tmp:
+        db = os.path.join(tmp, "property.db")
+        shutil.copy(os.path.join(ROOT, "db", "wandering_age.db"), db)
+        env = dict(os.environ, WANDERING_AGE_DB=db)
+        args = [sys.executable, os.path.join(ROOT, "wa"), "api", "property",
+                "--id", "prop_silt_stall9", "--transfer", "hh_quill",
+                "--owner-type", "household", "--why", "inheritance witnessed at the Food Line"]
+        preview = subprocess.run(args, cwd=ROOT, env=env, capture_output=True, text=True)
+        assert preview.returncode == 0 and json.loads(preview.stdout)["committed"] is False
+        con = __import__("sqlite3").connect(db)
+        assert con.execute("SELECT owner_id FROM properties WHERE id='prop_silt_stall9'").fetchone()[0] == "mara_quill"
+        con.close()
+        committed = subprocess.run(args + ["--commit"], cwd=ROOT, env=env,
+                                   capture_output=True, text=True)
+        assert committed.returncode == 0
+        con = __import__("sqlite3").connect(db)
+        assert con.execute("SELECT owner_type,owner_id FROM properties WHERE id='prop_silt_stall9'").fetchone() == ("household", "hh_quill")
+        assert con.execute("SELECT COUNT(*) FROM world_pulses WHERE domain='ownership'").fetchone()[0] == 1
+        con.close()
+
+
 if __name__ == "__main__":
     fns = [(n, f) for n, f in sorted(globals().items()) if n.startswith("test_")]
     failed = 0

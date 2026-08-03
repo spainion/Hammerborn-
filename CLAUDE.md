@@ -81,6 +81,19 @@ Consequences are queued with a delay and surface through `wa api elapse` when th
 due — kin learn of a death in 1d6+2 days, a witness starts a rumour within the week, a
 bounty is posted at a lawful port within two. You do not have to remember; the world does.
 
+The ordinary world moves too. Before writing a settled scene, query its living structure:
+
+```bash
+wa api society --place "The Many Mile"
+wa api property --id prop_mile_rig17
+```
+
+This returns owners and claims, households including children and dependants, shops and
+workers, political bodies, factions and subgroups, and named people whose beliefs and aims
+develop while time passes. A committed `elapse` returns their independent actions under
+`society_events`. Never freeze them until the player looks, and never treat children as
+scenery or miniature adults.
+
 ## Start of session
 
 Run these three commands and read the output before writing a word of fiction:

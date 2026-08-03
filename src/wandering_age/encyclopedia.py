@@ -67,6 +67,7 @@ td.num { text-align: right; white-space: nowrap; color: #5a4a36; }
 .registry-section { scroll-margin-top: 58px; }
 .registry-table { display: block; overflow-x: auto; page-break-inside: auto; }
 .registry-table tr { page-break-inside: avoid; }
+.registry-table th, .registry-table td { min-width: 7rem; overflow-wrap: anywhere; }
 .alpha-nav { display: flex; flex-wrap: wrap; gap: 6px; margin: 12px 0; }
 .alpha-nav a { border: 1px solid #c9bda6; padding: 2px 7px; text-decoration: none; color: #4a3c2c; }
 .index-list { columns: 3; column-gap: 22px; }

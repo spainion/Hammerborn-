@@ -167,6 +167,14 @@ INSERT INTO "bloodlines" VALUES('patent_line','Patent line','Technocrat lineage'
 INSERT INTO "bloodlines" VALUES('drowned_stock','Drowned stock','Deep-hold ancestry','Elevated haemoglobin and spleen volume; genuinely exceptional breath-hold, a documented adaptation','Surface light hurts: -1 perception in daylight','Surface-dwelling descendants of deep-hold exiles.');
 INSERT INTO "bloodlines" VALUES('unmarked','Unmarked','No line anyone kept','No inherited gift','No inherited burden','Most people. Nobody wrote your grandparents down.');
 INSERT INTO "bloodlines" VALUES('wyrm_get','Wyrm-get','Borer-city families','Trained directional memory rather than any innate sense; borer children are drilled on it from infancy','Open sky causes vertigo: -1 first round outdoors','Born under the ash and rarely comfortable above it.');
+CREATE TABLE businesses(
+  id TEXT PRIMARY KEY, place TEXT NOT NULL, district TEXT NOT NULL, name TEXT NOT NULL,
+  kind TEXT NOT NULL, owner TEXT NOT NULL, staff INTEGER NOT NULL CHECK(staff>=0),
+  stock TEXT NOT NULL, price_mod REAL NOT NULL, politics TEXT NOT NULL, note TEXT NOT NULL);
+INSERT INTO "businesses" VALUES('biz_brass_measure','Gutterlight','Lower Gantry','The Brass Measure','instrument repair','vell',3,'gauges; seals; quiet advice',1.15,'neutral in public, information broker in practice','Refuses unsafe pressure work regardless of payment.');
+INSERT INTO "businesses" VALUES('biz_nine_kettles','Siltmarket','Food Line','Nine Kettles','cookshop','mara_quill',4,'stew; boiled cloth; clean water',0.9,'feeds strikers on credit','Children eat before armed customers.');
+INSERT INTO "businesses" VALUES('biz_mile_coupling','The Many Mile','Rig Seventeen','Sorn Coupling','haulage and coupling','hh_sorn',6,'pins; tow cable; condenser time',1.05,'fuel-share conservative','A broken promise can split the convoy.');
+INSERT INTO "businesses" VALUES('biz_anchor_grease','Loomspire','Anchor Four','The Black Hand','cable service','loom_cable_court',11,'grease; wire; climbing harness',1.2,'Rooted cooperative','Its books expose who truly pays for the city to move.');
 CREATE TABLE canon_facts(
   id INTEGER PRIMARY KEY AUTOINCREMENT, day INTEGER, scope TEXT, subject TEXT,
   fact TEXT, source TEXT, contradicts_check TEXT);
@@ -239,7 +247,9 @@ INSERT INTO "cities" VALUES(51,'Limpet Row','exotic','Parasite town','640','host
 INSERT INTO "cities" VALUES(52,'The Carrion Court','exotic','Static wreck','1500','0','none','neutral','A dead engine-city colonized by scavengers. Will never move again.');
 INSERT INTO "cities" VALUES(53,'Rootstead','exotic','Settled (myth)','?','0','rooted','myth','The city that chose to stop and lived. Article of faith. Unconfirmed.');
 INSERT INTO "cities" VALUES(54,'Kestrel''s Gape','tread','Engine-city','8200','II','none','neutral','Runs the southern Meridian arc; buys engineers at any price.');
-INSERT INTO "cities" VALUES(55,'Kestrel Waystation','tread','Drift-village','210','III','none','prey','A fuel stop that trails Kestrels Gape, selling water at four times its worth.');
+INSERT INTO "cities" VALUES(55,'The Many Mile','caravan','convoy city','8,400','18 km/h','cinderkin','living','Forty-seven family rigs vote by fuel share; any rig may leave at dawn.');
+INSERT INTO "cities" VALUES(56,'Siltmarket','raft','seasonal market','3,100','6 km/h','guilds','living','A flat ash-sled bazaar that follows the hard crust and beaches for winter.');
+INSERT INTO "cities" VALUES(57,'Loomspire','cable','anchor town','5,700','4 km/h','rooted','living','Hauls itself between six pre-Sundering towers whose ownership decides its law.');
 CREATE TABLE city_services(
   city_class TEXT, service TEXT, availability TEXT, price_mod REAL, note TEXT,
   PRIMARY KEY(city_class, service));
@@ -269,6 +279,9 @@ INSERT INTO "city_state" VALUES('Cragmaw','ashflats','south-southwest, bending',
 INSERT INTO "city_state" VALUES('Gutterlight','ashflats','east along the Meridian',14.0,1,NULL,'3 days','Running ahead of Cragmaw''s line, as it always does.');
 INSERT INTO "city_state" VALUES('Ironhaven','brass_meridian','the circuit',9.0,2,NULL,'11 days','On schedule, as the Guild insists.');
 INSERT INTO "city_state" VALUES('The Auger','ashflats','submerged, heading north',2.0,1,NULL,'unknown','Under the ash. Surfaces twice a year.');
+INSERT INTO "city_state" VALUES('The Many Mile','ashflats','east by scattered family vote',18.0,28,'fuel and marriages','6 days to Gutterlight','Its lead rig changes weekly.');
+INSERT INTO "city_state" VALUES('Siltmarket','stillfields','north along hardened ash',6.0,41,'water and stall fees','seasonal','Soft ground can strand the whole market.');
+INSERT INTO "city_state" VALUES('Loomspire','scar','toward Anchor Four',4.0,19,'cable grease and grain','11 days to Anchor Four','One severed cable can change an election.');
 CREATE TABLE clan_state(
   clan TEXT PRIMARY KEY, strength INTEGER, morale INTEGER, pursuit_distance TEXT,
   knows_face INTEGER DEFAULT 0, losses INTEGER DEFAULT 0, note TEXT);
@@ -961,6 +974,16 @@ INSERT INTO "hooks" VALUES('cinderkin_feud','Forty kin will read the wreck-field
 INSERT INTO "hooks" VALUES('rootstead_myth','Rooted pilgrims pay for escort into the Stillfields, hunting the city that chose to stop.',NULL,0,0);
 INSERT INTO "hooks" VALUES('wyrm_charter','A borer-city surfaces near Gutterlight buying deep-ash charts. The Chartists say no; Omega says maybe.',NULL,0,0);
 INSERT INTO "hooks" VALUES('kestrel_contract','Kestrel''s Gape is hiring engineers and does not check papers.',12,0,0);
+CREATE TABLE households(
+  id TEXT PRIMARY KEY, culture TEXT NOT NULL, place TEXT NOT NULL, surname TEXT NOT NULL,
+  adults INTEGER NOT NULL CHECK(adults>=0), children INTEGER NOT NULL CHECK(children>=0),
+  dependents INTEGER NOT NULL CHECK(dependents>=0), livelihood TEXT NOT NULL,
+  pressure INTEGER NOT NULL CHECK(pressure BETWEEN 0 AND 100), secret TEXT NOT NULL,
+  outlook TEXT NOT NULL);
+INSERT INTO "households" VALUES('hh_sorn','cinderkin','The Many Mile','Sorn',3,4,1,'condenser hauling',38,'One adult sold the same fuel share twice.','Children learn rig coupling before letters and expect to vote at sixteen.');
+INSERT INTO "households" VALUES('hh_quill','guildborn','Siltmarket','Quill',2,1,2,'prepared food and laundry',57,'They hide an unlicensed chartist.','Security means a stocked kettle and no Guild inspector.');
+INSERT INTO "households" VALUES('hh_aran','rooted','Loomspire','Aran',4,3,0,'cable inspection',22,'Their tower deed is a careful forgery.','Education is communal; ownership is stewardship until challenged.');
+INSERT INTO "households" VALUES('hh_drail','scavenger','Gutterlight','Drail',1,2,1,'wreck sorting',73,'The eldest child found a live aether cell and told nobody.','Tomorrow is a practical problem, not a promise.');
 CREATE TABLE identity(key TEXT PRIMARY KEY, value TEXT);
 INSERT INTO "identity" VALUES('name','Sky-born Engineer');
 INSERT INTO "identity" VALUES('bloodline','thin_lung');
@@ -1624,6 +1647,13 @@ INSERT INTO "need_levels" VALUES('hunger',0,24,'Fed','No penalty.');
 INSERT INTO "need_levels" VALUES('hunger',25,72,'Hungry','-1 all after the second day.');
 INSERT INTO "need_levels" VALUES('hunger',73,168,'Starving','-3 all; healing stops entirely.');
 INSERT INTO "need_levels" VALUES('hunger',169,999,'Wasting','-5 all; permanent endurance loss on recovery.');
+CREATE TABLE npc_development(
+  npc TEXT PRIMARY KEY REFERENCES npcs(id), age INTEGER NOT NULL CHECK(age>=0),
+  family TEXT NOT NULL, education TEXT NOT NULL, aspiration TEXT NOT NULL,
+  belief TEXT NOT NULL, fear TEXT NOT NULL, autonomy TEXT NOT NULL,
+  insight TEXT NOT NULL, last_change_day INTEGER NOT NULL DEFAULT 1);
+INSERT INTO "npc_development" VALUES('vell',34,'estranged sister in a Guild convoy','instrument maker; forbidden aetherics notes','own a workshop nobody can confiscate','competence creates obligation','being registered as a technomancer','chooses clients by survivability, not wealth','Has begun separating what machines reveal from what frightened people project onto them.',1);
+INSERT INTO "npc_development" VALUES('mara_quill',29,'partner and one child','market arithmetic; kitchen medicine','buy a permanent berth','nobody should bargain while hungry','Guild discovery of the hidden chartist','extends credit, remembers every cruelty','Understands that private charity has already made her a public opponent.',1);
 CREATE TABLE npc_seeds(
   category TEXT, seed TEXT, PRIMARY KEY(category, seed));
 INSERT INTO "npc_seeds" VALUES('wants','a ticket that says they are what they claim');
@@ -1680,6 +1710,7 @@ INSERT INTO "npc_voice" VALUES('wick','v_cinderkin','Trails off mid-sentence and
 INSERT INTO "npc_voice" VALUES('cinderkin_clan','v_cinderkin','Speaks as a body: ''we are owed'', never ''I want''.','The debt answered. A name for the dead. The tokens returned.','How many of them are left, and how badly the feud is costing them.','Formal even in violence. They will state the debt before they act on it.');
 INSERT INTO "npc_voice" VALUES('skiff_captain','v_corsair','Names her weapon and talks to it while reloading.','Altitude, cargo, and no passengers she has not weighed up.','Where she is actually running to, and who is paying for the berth.','Wry until threatened, then very fast and entirely practical.');
 INSERT INTO "npc_voice" VALUES('harrow','v_guild','Quotes prices for information mid-sentence, as though reading.','Leverage. Debts owed to him rather than coin in hand.','Who else has asked about you this week.','Courteous, delighted to see you, and pricing you the whole time.');
+INSERT INTO "npc_voice" VALUES('mara_quill','v_guild','Counts bowls, children, exits and debts before answering a question.','A permanent berth, a fed household, and the hidden chartist kept alive.','That feeding the strike was a deliberate political choice.','Offers food before trust; becomes exact and unsentimental when anyone threatens a child.');
 CREATE TABLE npcs(id TEXT PRIMARY KEY, name TEXT, status TEXT, loc TEXT,
     disposition TEXT, ghost INTEGER DEFAULT 0, note TEXT, loc_detail TEXT);
 INSERT INTO "npcs" VALUES('vell','Captain Vell','alive','cloudsea','hostile-suspicious',0,'Saw the deserter jump. Survived the sabotage.','aboard the Cinderlark');
@@ -1687,6 +1718,7 @@ INSERT INTO "npcs" VALUES('wick','Wick','dead','tallow_run','-',1,'Cinderkin boy
 INSERT INTO "npcs" VALUES('cinderkin_clan','The Cinderkin','hunting','ashflats','blood-feud',0,'~40 strong. Do not yet know the player''s face.','following Cragmaw''s wake');
 INSERT INTO "npcs" VALUES('skiff_captain','The scattergun captain','alive','cloudsea','wary-hostile',0,'Beat the player''s attempted takeover. Has their measure.','airborne, fled Tallow Run');
 INSERT INTO "npcs" VALUES('harrow','Factor Harrow','alive','gutterlight','mercenary',0,'Guild fence who asks no questions and remembers every debt.','keeps a vault behind the market');
+INSERT INTO "npcs" VALUES('mara_quill','Mara Quill','alive','Siltmarket','guarded',0,'Cookshop owner, parent, creditor to hungry people, and unwilling political organiser.','Nine Kettles on the Food Line');
 CREATE TABLE origins(
   id TEXT PRIMARY KEY, name TEXT, culture TEXT, bloodline TEXT, upbringing TEXT,
   starting_skills TEXT, starting_kit TEXT, starting_omega INTEGER, hook TEXT);
@@ -1715,6 +1747,15 @@ INSERT INTO "physics" VALUES('thermal_signature','Why nothing hides','A city rad
 INSERT INTO "physics" VALUES('hydrogen_risk','The airship bargain','Hydrogen is the only lifting gas that can be made anywhere. Helium reserves were lost with the old industry.','Every airship is a calculated risk. Bonding, static discipline and no naked flame are not customs but survival rules.');
 INSERT INTO "physics" VALUES('ash_chemistry','What the Ashlands actually are','Sulphate and chloride aerosols with fine silicate particulate, from three centuries of vented industry and the Sundering''s atmospheric burn.','It scours lungs, etches glass, and eats untreated steel. It is also slowly settling out - measurably, over decades - which is the empirical core of the Rooted argument.');
 INSERT INTO "physics" VALUES('no_supernatural','On the absence of the supernatural','Nothing in this world violates physics. Aetheric sensitivity is a documented neurological response to low-frequency resonator emission; ghosts are hallucinations produced by trauma, sleep deprivation and hypoxia.','Characters may believe otherwise, and their cultures encourage them to. The world itself does not cooperate with that belief.');
+CREATE TABLE political_bodies(
+  id TEXT PRIMARY KEY, place TEXT NOT NULL, name TEXT NOT NULL, body_type TEXT NOT NULL,
+  faction TEXT, seats INTEGER NOT NULL CHECK(seats>=0),
+  legitimacy INTEGER NOT NULL CHECK(legitimacy BETWEEN 0 AND 100), agenda TEXT NOT NULL,
+  opposition TEXT NOT NULL, method TEXT NOT NULL);
+INSERT INTO "political_bodies" VALUES('mile_fuel_moot','The Many Mile','Fuel Moot','weighted assembly','cinderkin',47,61,'keep every family rig free to depart','water-share families','public tally weighted by stored fuel');
+INSERT INTO "political_bodies" VALUES('silt_licence_bench','Siltmarket','Licence Bench','merchant court','guilds',9,44,'raise winter berth fees','stallholders and porters','contracts, seizures, and selective forgiveness');
+INSERT INTO "political_bodies" VALUES('loom_cable_court','Loomspire','Cable Court','maintenance council','rooted',12,72,'repair Anchor Four before the next haul','deed claimants','open testimony followed by closed engineering vote');
+INSERT INTO "political_bodies" VALUES('gutter_shift_council','Gutterlight','Shift Council','labour council',NULL,18,53,'shorten bellows shifts after three deaths','furnace factors','slowdowns, mutual aid, and named witnesses');
 CREATE TABLE pov_craft(
   id TEXT PRIMARY KEY, principle TEXT, do_this TEXT, not_this TEXT, example TEXT);
 INSERT INTO "pov_craft" VALUES('body_first','The body reports before the mind interprets.','Give the sensation, then the recognition, in that order and with a gap between them.','Do not name the emotion and then illustrate it.','Something hits my thigh like a thrown hammer. I keep running. It is nine or ten steps before I look down.');
@@ -1764,6 +1805,15 @@ INSERT INTO "propagation_rules" VALUES('debt_inherits','A creditor dies','The de
 INSERT INTO "propagation_rules" VALUES('vacancy','A faction figure dies','Someone replaces them, and the replacement is either weaker and eager or harder and settled.','1-3 weeks','A vacancy is a hook, not a tidying-up.');
 INSERT INTO "propagation_rules" VALUES('city_eaten','A settlement is devoured','Everyone who traded there loses a market; refugees enter the nearest ports; prices move.','1-4 weeks','The economy notices before the politics do.');
 INSERT INTO "propagation_rules" VALUES('player_dies','The player character dies','The world continues. The character enters the registry as dead, their kills stay on the record, and a successor arrives into the world they made.','immediate','See the inheritance table for what carries and what does not.');
+CREATE TABLE properties(
+  id TEXT PRIMARY KEY, place TEXT NOT NULL, kind TEXT NOT NULL, name TEXT NOT NULL,
+  owner_type TEXT NOT NULL, owner_id TEXT NOT NULL, occupants TEXT NOT NULL,
+  value_omega INTEGER NOT NULL CHECK(value_omega>=0), condition TEXT NOT NULL,
+  claim_basis TEXT NOT NULL, income TEXT NOT NULL, note TEXT NOT NULL);
+INSERT INTO "properties" VALUES('prop_vell_shop','Gutterlight','shop','Vell''s Brass Measure','person','vell','Vell; two apprentices',480,'serviceable','registered purchase','gauge repair and discreet diagnostics','The back room is better secured than the till.');
+INSERT INTO "properties" VALUES('prop_mile_rig17','The Many Mile','family rig','Seventeenth Hearth','household','hh_sorn','Sorn household; three hired hands',2100,'worn','inheritance and fuel share','haulage vote and condenser rent','Leaving the convoy would erase two families'' water access.');
+INSERT INTO "properties" VALUES('prop_loom_anchor4','Loomspire','infrastructure','Anchor Four','group','loom_cable_court','rotating maintenance crews',12000,'strained','ancestral tower deed','route tolls','Its deed is older than the city and disputed by six households.');
+INSERT INTO "properties" VALUES('prop_silt_stall9','Siltmarket','market stall','Nine Kettles','person','mara_quill','Mara; partner; one child',190,'patched','seasonal licence','food and boiled filter cloth','The stall feeds debtors even when they cannot pay.');
 CREATE TABLE range_bands(
   band TEXT PRIMARY KEY, ratio TEXT, modifier INTEGER, note TEXT);
 INSERT INTO "range_bands" VALUES('point_blank','under 2m',2,'Close enough to be grabbed. Long weapons are a liability.');
@@ -1961,6 +2011,14 @@ INSERT INTO "skills" VALUES('medicine','intelligence','Wounds, infection, filter
 INSERT INTO "skills" VALUES('lore_reading','intelligence','Charts, relics, pre-Sundering script','read a chart 10; date a relic 14; decipher old script 17');
 INSERT INTO "skills" VALUES('navigation','perception','Read charts, fix a position, hold a course','follow a known route 9; fix a position by dead reckoning 13; cross the Stillfields uncharted 17');
 INSERT INTO "skills" VALUES('command','intelligence','Hold a group together and make it act','steady one frightened person 10; rally a wavering group 14; hold a broken group 18');
+CREATE TABLE social_groups(
+  id TEXT PRIMARY KEY, parent_group TEXT, culture TEXT NOT NULL, place TEXT NOT NULL,
+  name TEXT NOT NULL, kind TEXT NOT NULL, members INTEGER NOT NULL CHECK(members>=0),
+  belief TEXT NOT NULL, practice TEXT NOT NULL, tension TEXT NOT NULL);
+INSERT INTO "social_groups" VALUES('mile_uncoupled',NULL,'cinderkin','The Many Mile','The Uncoupled','youth movement',83,'a rig that cannot leave is property, not family','detach one rig for a night each new moon','elders call the practice wasteful and dangerous');
+INSERT INTO "social_groups" VALUES('silt_kettle_line',NULL,'mixed','Siltmarket','Kettle Line','mutual aid',126,'hunger voids obedience before it voids contracts','one meal without questions','the Licence Bench calls it concealed wages');
+INSERT INTO "social_groups" VALUES('loom_deedless','loom_cable_court','rooted','Loomspire','The Deedless','reform caucus',39,'maintenance labour creates a claim equal to inheritance','publish repair hours on the tower','six old families threaten to uncouple their votes');
+INSERT INTO "social_groups" VALUES('gutter_small_hands','gutter_shift_council','scavenger','Gutterlight','Small Hands School','learning circle',31,'children who can read gauges need not enter hot ducts','two hours of letters after sorting shift','foremen want the children back on piecework');
 CREATE TABLE stress_responses(
   id TEXT PRIMARY KEY, phase TEXT, trigger TEXT, first_person TEXT, mechanical TEXT);
 INSERT INTO "stress_responses" VALUES('tunnel_vision','during','Adrenaline at the moment of violence','The world narrows to a corridor. I can see his hands and nothing on either side of them. Later I will not be able to say who else was in the room.','-2 to notice anything outside the immediate threat');
@@ -2062,6 +2120,9 @@ INSERT INTO "taxonomy" VALUES('work','labour','Labour','Paid by the shift, no pa
 INSERT INTO "taxonomy" VALUES('work','trade','Trade','Paid by skill; a ticket or a master''s word required.','rigger, engineer','');
 INSERT INTO "taxonomy" VALUES('work','contract','Contract','Paid by the job, with terms and a penalty clause.','escort, survey','');
 INSERT INTO "taxonomy" VALUES('work','commission','Commission','Paid by outcome, deniable, usually illegal.','chart theft, sabotage','');
+INSERT INTO "taxonomy" VALUES('locomotion','caravan','Caravan','A settlement distributed across linked independent rigs; it can scatter and reform.','The Many Mile','Hard to besiege, hard to govern.');
+INSERT INTO "taxonomy" VALUES('locomotion','raft','Ash Raft','Broad low-pressure sleds poled and winched across compacted ash.','Siltmarket','Seasonal routes vanish after storms.');
+INSERT INTO "taxonomy" VALUES('locomotion','cable','Cable Crawler','A settlement hauling itself between inherited anchor towers.','Loomspire','Its route is fixed by surviving towers.');
 CREATE TABLE terms(term TEXT PRIMARY KEY, category TEXT, definition TEXT);
 INSERT INTO "terms" VALUES('Aether','substance','Common name for aetherite, a metastable lanthanide-hydride lattice laid down geologically under pressure. Stores roughly 40 MJ/kg and releases it when destabilised by a tuned acoustic resonator. The blue glow is emission in surrounding water vapour, not the material. Traded charged by the cell or raw by the cask.');
 INSERT INTO "terms" VALUES('Ashlands','geography','The poisoned surface of the world. Storm-lashed, chemically foul, unbreathable without a rebreather for more than a few hours. Where the cities walk.');
@@ -2324,6 +2385,10 @@ INSERT INTO "work" VALUES('survey','Vein survey','the flats','navigation',14,'20
 INSERT INTO "work" VALUES('wreck_crew','Wreck crew','wreck-fields','scavenge',10,'share of salvage','days','high','Gleaners do it better and resent the competition.');
 INSERT INTO "work" VALUES('boneset','Bonesetter''s hand','rover-towns','medicine',12,'8 Omega/day','days','low','There is always more work than there are hands.');
 INSERT INTO "work" VALUES('chart_running','Chart running','Gutterlight','stealth',15,'150 Omega','days','extreme','Unlicensed charts, past Guild eyes. They hang people for this.');
+CREATE TABLE world_pulses(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, day INTEGER NOT NULL, place TEXT NOT NULL,
+  domain TEXT NOT NULL, actor TEXT NOT NULL, action TEXT NOT NULL,
+  consequence TEXT NOT NULL);
 CREATE TABLE wounds(
   id TEXT PRIMARY KEY, location TEXT, mechanism TEXT, severity TEXT, blood_rate INTEGER,
   immediate TEXT, ongoing TEXT, treatment TEXT, untreated TEXT);
@@ -2352,6 +2417,8 @@ CREATE UNIQUE INDEX effects_unique ON effects(source_type,source_id,applies_to,I
 CREATE UNIQUE INDEX hit_distribution_key ON hit_distribution(aim, lo);
 CREATE INDEX idx_action_history_skill_day
   ON action_history(skill, day, id);
+CREATE INDEX idx_property_owner ON properties(owner_type,owner_id);
+CREATE INDEX idx_world_pulses_day ON world_pulses(day,place);
 DELETE FROM "sqlite_sequence";
 INSERT INTO "sqlite_sequence" VALUES('rules',15);
 INSERT INTO "sqlite_sequence" VALUES('log',15);

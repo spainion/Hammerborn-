@@ -612,6 +612,34 @@ def scenario_hard_limits():
     check("the world survives reckless attempts", okay, report[-200:])
     s.close()
 
+
+# ============================================================ SCENARIO 13
+def scenario_living_society():
+    """A shop changes hands while families, councils, and NPCs keep moving."""
+    print("\n[society] ownership, households, politics, and lives beyond the player")
+    s = Session("society")
+    before = s.api("society", "--place", "Siltmarket")
+    check("a city contains households including children", before.get("households", [{}])[0].get("children", 0) > 0,
+          str(before)[:160])
+    check("shops have owners, workers, stock, and politics",
+          all(b.get("owner") and b.get("staff", 0) and b.get("stock") and b.get("politics")
+              for b in before.get("businesses", [])), str(before.get("businesses")))
+    transfer = s.api("property", "--id", "prop_silt_stall9", "--transfer", "hh_quill",
+                     "--owner-type", "household", "--why", "inheritance witnessed at the Food Line",
+                     "--commit")
+    check("ownership changes only with a stated basis", transfer.get("committed") is True,
+          str(transfer))
+    elapsed = s.api("elapse", "--hours", "192", "--commit")
+    domains = {event["domain"] for event in elapsed.get("society_events", [])}
+    check("families and politics move while the player is absent", {"family", "politics"} <= domains,
+          str(domains))
+    check("named people think and act without waiting", "development" in domains, str(domains))
+    after = s.api("society", "--place", "Siltmarket")
+    check("world motion remains queryable canon", bool(after.get("recent_world_motion")), "")
+    okay, report = s.audit()
+    check("the evolving society remains relationally sound", okay, report[-200:])
+    s.close()
+
 SCENARIOS = {
     "firefight": scenario_firefight, "journey": scenario_journey, "wounds": scenario_wound_arc,
     "boarding": scenario_boarding, "conscience": scenario_conscience,
@@ -619,6 +647,7 @@ SCENARIOS = {
     "death": scenario_death, "narration": scenario_narration,
     "economy": scenario_economy, "succession": scenario_succession,
     "limits": scenario_hard_limits,
+    "society": scenario_living_society,
 }
 
 only = None

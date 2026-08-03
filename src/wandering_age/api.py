@@ -90,7 +90,8 @@ def advance_world_days(con, days: int) -> dict:
     """Advance the calendar and every unresolved hook through one shared path."""
     if days < 0:
         fail("time only runs forwards", "days must be zero or greater")
-    day = int(save_get(con, "day", 1)) + days
+    start_day = int(save_get(con, "day", 1))
+    day = start_day + days
     save_set(con, "day", day)
     expired = []
     for hook in rows(con, "SELECT * FROM hooks WHERE resolved=0 AND clock_days IS NOT NULL"):
@@ -98,7 +99,8 @@ def advance_world_days(con, days: int) -> dict:
         con.execute("UPDATE hooks SET elapsed=? WHERE id=?", (elapsed, hook["id"]))
         if hook["clock_days"] - elapsed <= 0:
             expired.append(hook["id"])
-    return {"day": day, "expired_clocks": expired}
+    society_events = _advance_society(con, start_day, day) if days else []
+    return {"day": day, "expired_clocks": expired, "society_events": society_events}
 
 
 # ----------------------------------------------------------------- commands
@@ -754,6 +756,70 @@ def cmd_sleep(con, a):
     out(res)
 
 
+def _advance_society(con, start_day: int, end_day: int) -> list[dict]:
+    """Let households, institutions, shops and named people act while time passes."""
+    pulses = []
+    for day in range(start_day + 1, end_day + 1):
+        cities = rows(con, "SELECT city,hunger FROM city_state ORDER BY city")
+        hunger_by_place = {r["city"]: int(r["hunger"] or 0) for r in cities}
+        bodies = rows(con, "SELECT * FROM political_bodies ORDER BY id")
+        if bodies:
+            body = bodies[day % len(bodies)]
+            hunger = hunger_by_place.get(body["place"], 30)
+            delta = -1 if hunger >= 50 else 1 if day % 3 == 0 else 0
+            legitimacy = max(0, min(100, int(body["legitimacy"]) + delta))
+            con.execute("UPDATE political_bodies SET legitimacy=? WHERE id=?",
+                        (legitimacy, body["id"]))
+            action = ("loses public trust under material pressure" if delta < 0 else
+                      "wins a narrow measure of consent" if delta > 0 else
+                      "holds its coalition together without gaining ground")
+            consequence = f"legitimacy {body['legitimacy']} -> {legitimacy}; agenda: {body['agenda']}"
+            con.execute("INSERT INTO world_pulses(day,place,domain,actor,action,consequence) "
+                        "VALUES(?,?,?,?,?,?)",
+                        (day, body["place"], "politics", body["name"], action, consequence))
+            pulses.append({"day": day, "place": body["place"], "domain": "politics",
+                           "actor": body["name"], "action": action, "consequence": consequence})
+
+        households = rows(con, "SELECT * FROM households ORDER BY id")
+        if households:
+            household = households[(day * 3) % len(households)]
+            hunger = hunger_by_place.get(household["place"], 30)
+            pressure_delta = 1 if hunger >= 40 else -1 if day % 2 == 0 else 0
+            pressure = max(0, min(100, int(household["pressure"]) + pressure_delta))
+            con.execute("UPDATE households SET pressure=? WHERE id=?",
+                        (pressure, household["id"]))
+            if pressure_delta:
+                action = ("cuts consumption and calls in an obligation" if pressure_delta > 0
+                          else "repays a small debt and restores a relationship")
+                consequence = f"household pressure {household['pressure']} -> {pressure}"
+                con.execute("INSERT INTO world_pulses(day,place,domain,actor,action,consequence) "
+                            "VALUES(?,?,?,?,?,?)",
+                            (day, household["place"], "family", household["surname"],
+                             action, consequence))
+                pulses.append({"day": day, "place": household["place"], "domain": "family",
+                               "actor": household["surname"], "action": action,
+                               "consequence": consequence})
+
+        people = rows(con, "SELECT nd.*,n.name,n.loc FROM npc_development nd "
+                           "JOIN npcs n ON n.id=nd.npc ORDER BY nd.npc")
+        for person in people:
+            if day - int(person["last_change_day"]) < 7:
+                continue
+            insight = (f"On day {day}, experience tested the belief that {person['belief'].lower()}; "
+                       f"the unresolved aim remains to {person['aspiration'].lower()}.")
+            con.execute("UPDATE npc_development SET insight=?,last_change_day=? WHERE npc=?",
+                        (insight, day, person["npc"]))
+            consequence = f"new insight: {insight}"
+            con.execute("INSERT INTO world_pulses(day,place,domain,actor,action,consequence) "
+                        "VALUES(?,?,?,?,?,?)",
+                        (day, person["loc"], "development", person["name"],
+                         person["autonomy"], consequence))
+            pulses.append({"day": day, "place": person["loc"], "domain": "development",
+                           "actor": person["name"], "action": person["autonomy"],
+                           "consequence": consequence})
+    return pulses
+
+
 def cmd_elapse(con, a):
     """Pass time. Clocks tick, needs rise, wounds worsen. The engine's honest bookkeeping."""
     if not math.isfinite(a.hours) or a.hours <= 0:
@@ -774,9 +840,12 @@ def cmd_elapse(con, a):
     if a.commit:
         advanced = advance_world_days(con, whole_days)
         day = advanced["day"]
+        society_events = advanced["society_events"]
     else:
-        advanced = {"day": current_day + whole_days, "expired_clocks": []}
+        advanced = {"day": current_day + whole_days, "expired_clocks": [],
+                    "society_events": []}
         day = advanced["day"]
+        society_events = []
     # condition progression
     for r in con.execute("SELECT ac.condition, ac.day_applied FROM active_conditions ac"):
         elapsed = day - (r["day_applied"] or day)
@@ -813,13 +882,60 @@ def cmd_elapse(con, a):
     if a.commit:
         con.commit()
     v, _ = None, None
-    out({"ok": True, "hours_passed": hours, "events": events, "committed": bool(a.commit),
+    out({"ok": True, "hours_passed": hours, "events": events,
+         "society_events": society_events, "committed": bool(a.commit),
          "calendar": {"day": day, "hour_remainder": remainder_after,
                       "days_advanced": whole_days, "expired_clocks": advanced["expired_clocks"]},
          "hours_awake": save_get(con, "hours_awake"),
          "thirst_hours": save_get(con, "thirst_hours"),
          "hunger_hours": save_get(con, "hunger_hours"),
          "next": "call vitals to see the penalties this now imposes"})
+
+
+def cmd_society(con, a):
+    """Return the people and institutions that make a place continue without the player."""
+    place = a.place or ""
+    like = f"%{place}%"
+    clause = " WHERE place LIKE ?" if place else ""
+    params = (like,) if place else ()
+    out({"ok": True, "place": a.place,
+         "properties": rows(con, "SELECT * FROM properties" + clause + " ORDER BY place,name", params),
+         "households": rows(con, "SELECT * FROM households" + clause + " ORDER BY place,surname", params),
+         "businesses": rows(con, "SELECT * FROM businesses" + clause + " ORDER BY place,name", params),
+         "politics": rows(con, "SELECT * FROM political_bodies" + clause + " ORDER BY place,name", params),
+         "groups": rows(con, "SELECT * FROM social_groups" + clause + " ORDER BY place,name", params),
+         "people": rows(con, "SELECT nd.*,n.name,n.loc,n.disposition FROM npc_development nd "
+                              "JOIN npcs n ON n.id=nd.npc " +
+                              ("WHERE n.loc LIKE ? " if place else "") + "ORDER BY n.loc,n.name", params),
+         "recent_world_motion": rows(con, "SELECT * FROM world_pulses" + clause +
+                                     " ORDER BY day DESC,id DESC LIMIT 40", params),
+         "note": "These actors have property, pressure, agendas and development independent of the player."})
+
+
+def cmd_property(con, a):
+    """Inspect ownership or transfer a real claim with an explicit basis."""
+    if not a.id:
+        out({"ok": True, "properties": rows(con, "SELECT * FROM properties ORDER BY place,name")})
+    prop = one(con, "SELECT * FROM properties WHERE id=?", (a.id,))
+    if not prop:
+        fail(f"unknown property '{a.id}'", "call `wa api property` to list claims")
+    if not a.transfer:
+        out({"ok": True, "property": prop, "committed": False})
+    if not a.why:
+        fail("a property transfer requires --why", "state sale, inheritance, seizure, gift, or judgement")
+    owner_type = a.owner_type or "person"
+    preview = {"from": {"type": prop["owner_type"], "id": prop["owner_id"]},
+               "to": {"type": owner_type, "id": a.transfer}, "basis": a.why}
+    if a.commit:
+        day = int(save_get(con, "day", 1))
+        con.execute("UPDATE properties SET owner_type=?,owner_id=?,claim_basis=? WHERE id=?",
+                    (owner_type, a.transfer, a.why, a.id))
+        con.execute("INSERT INTO world_pulses(day,place,domain,actor,action,consequence) "
+                    "VALUES(?,?,?,?,?,?)",
+                    (day, prop["place"], "ownership", a.transfer, "takes legal possession",
+                     f"{prop['name']}: {prop['owner_id']} -> {a.transfer}; basis: {a.why}"))
+        con.commit()
+    out({"ok": True, "property": prop, "transfer": preview, "committed": bool(a.commit)})
 
 
 # ----------------------------------------------------------------- groups and flight
@@ -959,6 +1075,13 @@ def cmd_city(con, a):
                              if city and city["faction"] else None),
          "regional_cultures": (rows(con, "SELECT * FROM cultures WHERE region LIKE ?",
                                      (f"%{st['region']}%",)) if st else []),
+         "society": {
+             "properties": rows(con, "SELECT * FROM properties WHERE place LIKE ?", (f"%{name}%",)),
+             "households": rows(con, "SELECT * FROM households WHERE place LIKE ?", (f"%{name}%",)),
+             "businesses": rows(con, "SELECT * FROM businesses WHERE place LIKE ?", (f"%{name}%",)),
+             "politics": rows(con, "SELECT * FROM political_bodies WHERE place LIKE ?", (f"%{name}%",)),
+             "groups": rows(con, "SELECT * FROM social_groups WHERE place LIKE ?", (f"%{name}%",)),
+         },
          "type_context": rows(con, "SELECT class,COUNT(*) count,GROUP_CONCAT(DISTINCT family) families "
                                       "FROM cities WHERE class=? GROUP BY class", (cls,)) if cls else []})
 
@@ -2169,6 +2292,7 @@ COMMANDS = {
     "vitals": cmd_vitals, "sleep": cmd_sleep, "elapse": cmd_elapse,
     "group": cmd_group, "flight": cmd_flight, "rig": cmd_rig, "party": cmd_party,
     "city": cmd_city, "map": cmd_map, "cover": cmd_cover, "travel": cmd_travel,
+    "society": cmd_society, "property": cmd_property,
     "discover": cmd_discover,
     "origins": cmd_origins, "create": cmd_create, "roster": cmd_roster,
     "person": cmd_person, "ripple": cmd_ripple,
@@ -2297,6 +2421,10 @@ def main(argv=None):
     pa.add_argument("--loyalty", type=int); pa.add_argument("--skills"); pa.add_argument("--wants")
     ci = sub.add_parser("city"); ci.add_argument("city", nargs="?")
     mp = sub.add_parser("map"); mp.add_argument("--place")
+    so = sub.add_parser("society"); so.add_argument("--place")
+    po = sub.add_parser("property"); po.add_argument("--id"); po.add_argument("--transfer")
+    po.add_argument("--owner-type", choices=("person", "household", "group", "faction"))
+    po.add_argument("--why"); po.add_argument("--commit", action="store_true")
     cv = sub.add_parser("cover"); cv.add_argument("--take"); cv.add_argument("--leave", action="store_true")
     cv.add_argument("--hit", type=int); cv.add_argument("--note")
     tv = sub.add_parser("travel"); tv.add_argument("--region"); tv.add_argument("--chart", action="store_true")

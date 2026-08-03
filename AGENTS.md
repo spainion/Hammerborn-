@@ -42,6 +42,8 @@ as distance, elapsed time, combatant counts, and fall height reject negative val
 | `progression` | `--limit` | every skill's uncapped rank/XP/use record and recent action history |
 | `map` | `--place` | moving-world route graph, regions, city types, courses, and cultures |
 | `city` | `city` | city machinery, current course, districts, services, and cultural context |
+| `society` | `--place` | property, households, shops, politics, subgroups, developing NPCs, and recent world motion |
+| `property` | `--id`, `--transfer`, `--owner-type`, `--why`, `--commit` | inspect or transfer a claim with provenance |
 | `rig` | `--acquire`, `--fuel`, `--commit` | preview or acquire the owned vehicle, fuel state, damage systems, and upgrades |
 | `travel` | `--region`, `--origin`, `--destination`, `--commit` | one real travel day, route, supplies, fuel, navigation, weather, and encounter |
 
@@ -93,6 +95,13 @@ through committed turns, travel, injury, treatment, sleep, moral acts, bleeding,
 succession, then runs SQLite integrity checks and the complete world audit on every campaign.
 Parallel writers never share a database. Use `--keep <directory>` only when failed campaign
 files are needed for diagnosis.
+
+Committed `elapse` calls also advance the living society. Households respond to material
+pressure, political bodies gain or lose legitimacy, and NPCs pursue their own stated aims
+and record new insights. These changes appear in `society_events` and `world_pulses`; do not
+erase them because the player was elsewhere. Use `society --place` before scenes involving
+ownership, families, shops, children, factions, or local politics. Property changes require
+`property --why` and remain previews until `--commit`.
 
 Do not commit generated binary artifacts. `book/*.pdf`, `book/*.epub`, and repository ZIP
 archives are ignored so pull requests remain text-reviewable. Regenerate local book exports
@@ -170,7 +179,7 @@ WANDERING_AGE_DB=/srv/games/ashfall.db python3 wa status
 
 ## Context management
 
-The encyclopedia is 125,000 characters and will not fit alongside a conversation. Generate
+The complete encyclopedia is roughly 800,000 characters and will not fit alongside a conversation. Generate
 the briefing pack instead:
 
 ```bash

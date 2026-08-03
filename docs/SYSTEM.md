@@ -13,6 +13,19 @@ attributes, creates rank and experience state, records Forge provenance, and res
 originating action. Player-generated expertise therefore enters the full engine immediately
 without silently accepting typos.
 
+## Living society and ownership
+
+Property is a persisted claim, not an inventory label. Every registered property states its
+place, use, owner type and identity, occupants, value, condition, claim basis, income, and
+social complication. Transfers are previewable and require a stated basis—sale, inheritance,
+gift, seizure, or judgement—before commitment.
+
+`society --place` assembles households, children and dependants, shops and workers, political
+bodies, factions, subgroups, developing named people, and recent autonomous events. Committed
+elapsed days change household pressure and political legitimacy and let named people act on
+their aspirations and revise their recorded insights. The resulting `world_pulses` are canon
+even when the player was absent.
+
 ## Resolution
 
 All checks are `d20 + attribute modifier (+ skill rank) vs a difficulty class`.

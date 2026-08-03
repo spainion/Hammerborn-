@@ -428,6 +428,36 @@ check("npc_seeds category with too few entries to vary",
       q("SELECT category FROM npc_seeds GROUP BY category HAVING COUNT(*) < 6").fetchall(),
       level="warn", fmt=lambda r: r['category'])
 
+# ---- 14. living society ----
+check("property owner cannot be resolved",
+      q("""SELECT id,owner_type,owner_id FROM properties WHERE
+           (owner_type='person' AND owner_id NOT IN (SELECT id FROM npcs)) OR
+           (owner_type='household' AND owner_id NOT IN (SELECT id FROM households)) OR
+           (owner_type='group' AND owner_id NOT IN (SELECT id FROM social_groups UNION SELECT id FROM political_bodies)) OR
+           (owner_type='faction' AND owner_id NOT IN (SELECT id FROM factions)) OR
+           owner_type NOT IN ('person','household','group','faction')""").fetchall(),
+      fmt=lambda r: f"{r['id']} -> {r['owner_type']}:{r['owner_id']}")
+check("household has impossible population or pressure",
+      q("SELECT id FROM households WHERE adults<0 OR children<0 OR dependents<0 "
+        "OR pressure NOT BETWEEN 0 AND 100").fetchall(), fmt=lambda r: r['id'])
+check("political body points at unknown faction",
+      q("SELECT id,faction FROM political_bodies WHERE faction IS NOT NULL "
+        "AND faction NOT IN (SELECT id FROM factions)").fetchall(),
+      fmt=lambda r: f"{r['id']} -> {r['faction']}")
+check("social subgroup points at unknown parent",
+      q("SELECT id,parent_group FROM social_groups WHERE parent_group IS NOT NULL "
+        "AND parent_group NOT IN (SELECT id FROM social_groups UNION SELECT id FROM political_bodies)").fetchall(),
+      fmt=lambda r: f"{r['id']} -> {r['parent_group']}")
+check("business has no owner, workers, stock, or politics",
+      q("SELECT id FROM businesses WHERE length(owner)=0 OR staff<0 OR length(stock)=0 "
+        "OR length(politics)=0").fetchall(), fmt=lambda r: r['id'])
+check("developing NPC lacks motive or intellectual state",
+      q("SELECT npc FROM npc_development WHERE length(aspiration)<10 OR length(belief)<10 "
+        "OR length(autonomy)<10 OR length(insight)<10").fetchall(), fmt=lambda r: r['npc'])
+check("world pulse has invalid chronology or no consequence",
+      q("SELECT id FROM world_pulses WHERE day<1 OR length(action)<5 OR length(consequence)<5").fetchall(),
+      fmt=lambda r: r['id'])
+
 # ---- report ----
 print(f"\nWANDERING AGE - INTEGRITY AUDIT")
 print("=" * 60)
