@@ -1227,6 +1227,17 @@ def test_parallel_campaign_soak_uses_isolated_real_databases():
                for item in report["campaigns"])
 
 
+def test_declared_python_floor_and_package_versions_stay_aligned():
+    """Packaging, runtime diagnostics, and the exported version are one contract."""
+    import tomllib
+    import wandering_age
+
+    with open(os.path.join(ROOT, "pyproject.toml"), "rb") as project_file:
+        project = tomllib.load(project_file)
+    assert tuple(project["project"]["requires-python"].strip(">=").split(".")) == ("3", "11")
+    assert project["project"]["version"] == wandering_age.__version__
+
+
 if __name__ == "__main__":
     fns = [(n, f) for n, f in sorted(globals().items()) if n.startswith("test_")]
     failed = 0

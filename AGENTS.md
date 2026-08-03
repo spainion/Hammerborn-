@@ -5,6 +5,10 @@ wiring the engine into agent frameworks, tool-calling APIs, and other runtimes.
 
 ## Contract
 
+The package and runtime both require Python 3.11 or newer. Keep the version in
+`pyproject.toml` synchronized with `wandering_age.__version__`; the regression suite
+checks both pieces of integration metadata.
+
 Every machine command follows the same shape:
 
 ```
