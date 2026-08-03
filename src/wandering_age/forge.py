@@ -331,6 +331,34 @@ def _maintain_derived(con, table, data):
     return made
 
 
+def learn_skill(con, *, skill_id: str, attribute: str, description: str,
+                rationale: str) -> dict:
+    """Adopt a player-created skill atomically into canon and progression.
+
+    This is the narrow, programmatic equivalent of Forge define for the natural turn
+    loop. Callers must still make learning explicit; typos are never silently canonised.
+    """
+    ensure_meta(con)
+    if not re.fullmatch(r"[a-z][a-z0-9_]{1,62}", skill_id):
+        raise ValueError("skill id must be lowercase letters, digits, and underscores")
+    if not con.execute("SELECT 1 FROM attributes WHERE attr=?", (attribute,)).fetchone():
+        raise ValueError(f"unknown governing attribute {attribute!r}")
+    if con.execute("SELECT 1 FROM skills WHERE id=?", (skill_id,)).fetchone():
+        raise ValueError(f"skill {skill_id!r} already exists")
+    example_dcs = "routine use 8; pressured use 11; dangerous use 14; expert feat 17"
+    con.execute("INSERT INTO skills(id,attr,description,example_dcs) VALUES(?,?,?,?)",
+                (skill_id, attribute, description[:500], example_dcs))
+    derived = _maintain_derived(con, "skills", {"id": skill_id})
+    payload = {"id": skill_id, "attr": attribute, "description": description,
+               "example_dcs": example_dcs}
+    con.execute(
+        "INSERT INTO forge_log(ts,day,op,table_name,row_key,payload,rationale,undo_sql) "
+        "VALUES(?,?,?,?,?,?,?,?)",
+        (int(time.time()), day_of(con), "learn", "skills", skill_id,
+         json.dumps(payload), rationale, f"DELETE FROM skills WHERE id='{skill_id}'"))
+    return {"skill": payload, "derived_rows": derived, "provenance": rationale}
+
+
 # ---------------------------------------------------------------- extend
 TYPE_MAP = {"text": "TEXT", "str": "TEXT", "string": "TEXT", "int": "INTEGER",
             "integer": "INTEGER", "num": "REAL", "real": "REAL", "float": "REAL"}

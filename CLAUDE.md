@@ -171,6 +171,18 @@ If something in your scene did not match, add the phrase rather than working aro
 wa api forge define --table modifier_cues --data '{"modifier":"footing_treacherous","phrase":"slick with condenser runoff"}'
 ```
 
+If the player's action genuinely introduces a new skill, learn and use it without leaving
+the turn loop:
+
+```bash
+wa api turn --action "I decode tread knocks through the hull" --skill hull_sign \
+  --learn --commit
+```
+
+The engine selects only a real character attribute, creates progression records, logs Forge
+provenance, and resolves the action. Unknown skills without `--learn` remain non-mutating
+previews so a misspelling never becomes canon.
+
 ## Traits apply themselves
 
 Traits, bloodline, upbringing and formative history now carry mechanical effects and reach

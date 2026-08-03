@@ -484,6 +484,29 @@ def _constrain_attempt(*, limit: str, risk: str, consequence: str, rank: int,
     return outcome, assessment
 
 
+def _governing_attribute(con, requested: str | None, text: str) -> str:
+    """Choose only from the character's canonical attributes for a new skill."""
+    valid = {r["attr"] for r in con.execute("SELECT attr FROM attributes")}
+    if requested:
+        if requested not in valid:
+            fail(f"unknown governing attribute '{requested}'", "valid: " + ", ".join(sorted(valid)))
+        return requested
+    words = set(re.findall(r"[a-z]+", (text or "").lower()))
+    cues = {
+        "mechanical_prowess": {"machine", "repair", "build", "gear", "engine", "craft"},
+        "steam_mastery": {"steam", "boiler", "pressure", "valve", "tread"},
+        "aetheric_affinity": {"aether", "resonator", "cell", "technomancy"},
+        "intelligence": {"know", "study", "read", "reason", "plan", "language"},
+        "perception": {"find", "track", "aim", "notice", "search", "listen"},
+        "endurance": {"survive", "resist", "breathe", "march", "hunger", "pain"},
+        "strength": {"lift", "break", "wrestle", "strike", "force", "climb"},
+        "agility": {"dodge", "balance", "sneak", "jump", "ride", "move"},
+    }
+    scored = [(len(words & terms), attr) for attr, terms in cues.items() if attr in valid]
+    score, choice = max(scored, default=(0, "intelligence"))
+    return choice if score else ("intelligence" if "intelligence" in valid else sorted(valid)[0])
+
+
 def cmd_turn(con, a):
     """Resolve, narrate and optionally persist one player action end to end."""
     if a.advance_days < 0:
@@ -491,6 +514,7 @@ def cmd_turn(con, a):
     result = {"ok": True, "action": a.action, "committed": bool(a.commit),
               "resolution": None, "world": {}}
     progression = None
+    learned_skill = None
     if a.skill:
         sk = one(con,
                  "SELECT s.*, COALESCE(k.rank,0) rank FROM skills s "
@@ -499,18 +523,35 @@ def cmd_turn(con, a):
         if not sk:
             similar = rows(con, "SELECT id,attr,description FROM skills WHERE id LIKE ? LIMIT 5",
                            (f"%{a.skill}%",))
-            attr = a.attribute or "agility"
-            out({"ok": False, "error": f"no skill matching '{a.skill}'", "similar": similar,
-                 "adaptive_expansion": {
-                     "workflow": ["forge describe --table skills",
-                                  "forge similar --table skills --text ...",
-                                  "forge define --table skills --data ... --why ..."],
-                     "ready_data": {"id": re.sub(r"[^a-z0-9]+", "_", a.skill.lower()).strip("_"),
-                                    "name": a.skill.strip().title(), "attr": attr,
-                                    "description": a.action,
-                                    "example_dcs": "DC 8 routine; DC 11 pressured; DC 14 dangerous"},
-                     "note": "Define canon once through Forge; its rank and XP rows are automatic."
-                 }}, 1)
+            attr = _governing_attribute(con, a.attribute, f"{a.skill} {a.action}")
+            if a.learn:
+                if not a.commit:
+                    fail("learning a new skill requires --commit",
+                         "preview the proposed definition without --learn, or add --commit")
+                skill_id = re.sub(r"[^a-z0-9]+", "_", a.skill.lower()).strip("_")
+                from wandering_age.forge import learn_skill
+                try:
+                    learned_skill = learn_skill(
+                        con, skill_id=skill_id, attribute=attr,
+                        description=f"Learned through play: {a.action.strip()}",
+                        rationale=f"Player introduced and used '{a.skill}' during a committed turn")
+                except ValueError as ex:
+                    fail(str(ex), "choose a unique skill name and a canonical attribute")
+                sk = one(con,
+                         "SELECT s.*, COALESCE(k.rank,0) rank FROM skills s "
+                         "LEFT JOIN skill_ranks k ON k.skill=s.id WHERE s.id=?", (skill_id,))
+            else:
+                out({"ok": False, "error": f"no skill matching '{a.skill}'", "similar": similar,
+                     "adaptive_expansion": {
+                         "workflow": ["retry turn with --learn --commit to adopt the proposed skill",
+                                      "forge similar --table skills --text ...",
+                                      "forge define --table skills --data ... --why ..."],
+                         "ready_data": {"id": re.sub(r"[^a-z0-9]+", "_", a.skill.lower()).strip("_"),
+                                        "name": a.skill.strip().title(), "attr": attr,
+                                        "description": a.action,
+                                        "example_dcs": "DC 8 routine; DC 11 pressured; DC 14 dangerous"},
+                         "note": "Use --learn --commit for frictionless, explicit adoption; typos remain previews."
+                     }}, 1)
         attr = one(con, "SELECT * FROM attributes WHERE attr=?", (sk["attr"],))
         mod = modifier(attr["score"]) + sk["rank"]
         support = related_skill_modifiers(con, primary=sk["id"], action=a.action,
@@ -562,6 +603,8 @@ def cmd_turn(con, a):
             progression["committed"] = True
             con.commit()
         result["progression"] = progression
+        if learned_skill:
+            result["learned_skill"] = learned_skill
     if a.advance_days:
         if a.commit:
             result["world"].update(advance_world_days(con, a.advance_days))
@@ -2174,6 +2217,8 @@ def main(argv=None):
     t.add_argument("--support", default="", help="comma-separated related skills bearing on the action")
     t.add_argument("--context", default="", help="comma-separated active context keys")
     t.add_argument("--attribute", help="attribute proposed when an unknown skill needs forging")
+    t.add_argument("--learn", action="store_true",
+                   help="with --commit, atomically adopt an unknown skill and use it this turn")
     t.add_argument("--limit", choices=("none", "ability", "knowledge", "physics"), default="none",
                    help="hard ceiling governing the result; the action is still attempted")
     t.add_argument("--risk", choices=("routine", "dangerous", "severe", "lethal"),

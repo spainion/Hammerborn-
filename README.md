@@ -76,6 +76,7 @@ docs/
 ```bash
 python3 wa api state          # full state as JSON
 python3 wa api turn --action "I brace and fire" --skill gunplay --dc 14 --commit
+python3 wa api turn --action "I read hull-sign" --skill hull_sign --learn --commit
 python3 wa api progression    # uncapped per-skill experience and action history
 python3 wa api act --act kill_stranger --commit
 python3 wa context            # ~4k-token briefing pack for a context window
@@ -84,6 +85,11 @@ python3 wa context            # ~4k-token briefing pack for a context window
 Every `wa api` command returns one JSON object. Exit 0 with `"ok": true`, or exit 1 with
 `"ok": false`, an `error`, and a `hint` listing valid values. No tracebacks reach the
 caller.
+
+An unknown skill is previewed with a canonical governing attribute inferred from the
+action. Add `--learn --commit` to adopt it explicitly during that same turn: the Forge
+records provenance and creates rank, experience, and action-history integration
+atomically. Typos are never learned unless the caller asks.
 
 ## The command line
 
@@ -248,10 +254,13 @@ catastrophic wound that barely bleeds or a violent act no culture has a position
 
 ## The book
 
-`python3 wa book` regenerates a 50-page encyclopedia in HTML, PDF and EPUB from the
-database: history, materials, engineering, physical constraints, the register of 54
-cities, the powers, faction technology, geography, economy, medicine, peoples and
-conscience, the practice of violence, persons of record, and a glossary.
+`python3 wa book` regenerates the complete encyclopedia in HTML, PDF and EPUB from one
+database-backed document: history, materials, engineering, physical constraints, the
+register of cities, powers, faction technology, geography, economy, medicine, peoples,
+conscience, violence, persons, glossary, character rules, every registry table and record,
+and an alphabetical deep-link index. The HTML edition adds responsive tables and live
+registry filtering; print styling and structured EPUB chapters preserve readability in
+the other formats.
 
 Edit the database, regenerate, and the book is current.
 

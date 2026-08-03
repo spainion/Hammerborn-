@@ -54,6 +54,11 @@ consequential skill action earns individual experience; thresholds scale algorit
 and ranks have no ceiling. An unknown skill returns a ready Forge definition workflow so
 the narrative can expand the skill catalogue without silently canonising a typo.
 
+For explicit zero-friction adoption, repeat the unknown-skill turn with `--learn --commit`.
+The engine infers a governing attribute from canonical attributes (or validates
+`--attribute`), writes Forge provenance, creates rank and experience rows, and resolves the
+same action. Never use `--learn` to conceal a typo; without it, unknown names remain previews.
+
 All actions may be attempted; outcomes are not guaranteed. For an action crossing a hard
 boundary, pass `turn --limit ability`, `--limit knowledge`, or `--limit physics`, together
 with `--risk routine|dangerous|severe|lethal` and an honest `--consequence` domain.
@@ -92,6 +97,8 @@ files are needed for diagnosis.
 Do not commit generated binary artifacts. `book/*.pdf`, `book/*.epub`, and repository ZIP
 archives are ignored so pull requests remain text-reviewable. Regenerate local book exports
 with `python3 wa book`; keep the generator and HTML output as the reviewable sources.
+The HTML is the canonical complete edition with searchable full-registry and alphabetical
+indexes; PDF and EPUB must be generated from that same document rather than maintained by hand.
 
 ## Forge subcommands (world growth)
 

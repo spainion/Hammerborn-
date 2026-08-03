@@ -1267,6 +1267,48 @@ def test_untrained_knowledge_cannot_be_created_by_a_lucky_roll():
     assert "required_followup" not in assessment["consequence"]
 
 
+def test_unknown_skill_can_be_learned_and_used_atomically():
+    with tempfile.TemporaryDirectory() as tmp:
+        db = os.path.join(tmp, "learning.db")
+        shutil.copy(os.path.join(ROOT, "db", "wandering_age.db"), db)
+        env = dict(os.environ, WANDERING_AGE_DB=db)
+        proc = subprocess.run(
+            [sys.executable, os.path.join(ROOT, "wa"), "api", "turn",
+             "--action", "I translate semaphore clicks through a hull plate",
+             "--skill", "hull_sign", "--learn", "--commit", "--dc", "11"],
+            cwd=ROOT, env=env, capture_output=True, text=True)
+        result = json.loads(proc.stdout)
+        assert proc.returncode == 0 and result["resolution"]["skill"] == "hull_sign"
+        canonical = {"strength", "agility", "endurance", "intelligence", "perception",
+                     "mechanical_prowess", "steam_mastery", "aetheric_affinity"}
+        assert result["learned_skill"]["skill"]["attr"] in canonical
+        con = __import__("sqlite3").connect(db)
+        counts = con.execute("""SELECT
+          (SELECT COUNT(*) FROM skills WHERE id='hull_sign'),
+          (SELECT COUNT(*) FROM skill_ranks WHERE skill='hull_sign'),
+          (SELECT COUNT(*) FROM skill_experience WHERE skill='hull_sign'),
+          (SELECT COUNT(*) FROM forge_log WHERE row_key='hull_sign'),
+          (SELECT COUNT(*) FROM action_history WHERE skill='hull_sign')""").fetchone()
+        con.close()
+        assert counts == (1, 1, 1, 1, 1)
+
+
+def test_encyclopedia_indexes_every_registry_table():
+    proc = subprocess.run([sys.executable, os.path.join(ROOT, "wa"), "book", "--html"],
+                          cwd=ROOT, capture_output=True, text=True)
+    assert proc.returncode == 0
+    with open(os.path.join(ROOT, "book", "wandering_age_encyclopedia.html"),
+              encoding="utf-8") as book_file:
+        book = book_file.read()
+    con = __import__("sqlite3").connect(os.path.join(ROOT, "db", "wandering_age.db"))
+    tables = [row[0] for row in con.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")]
+    con.close()
+    assert all(f'id="table-{table}"' in book for table in tables)
+    assert "Complete Registry" in book and "Alphabetical Index" in book
+    assert "registry-search" in book and "@media print" in book
+
+
 if __name__ == "__main__":
     fns = [(n, f) for n, f in sorted(globals().items()) if n.startswith("test_")]
     failed = 0
