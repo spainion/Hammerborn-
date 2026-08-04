@@ -581,12 +581,73 @@ def scenario_succession():
     check("the world survives a change of protagonist", okay, report[-200:])
     s.close()
 
+
+# ============================================================ SCENARIO 12
+def scenario_hard_limits():
+    """Reckless actions happen, but luck cannot repeal physics or missing expertise."""
+    print("\n[limits] impossible, untrained, and lethal player choices")
+    s = Session("limits")
+    cases = [
+        ("I leap unaided from the flats onto a cloud-city", "physics", "lethal", "bodily"),
+        ("I breathe ash without a filter because I refuse the need for air", "physics", "lethal", "bodily"),
+        ("I stop the crawler by catching its tread in my bare hands", "ability", "lethal", "bodily"),
+        ("I reconstruct a sealed Guild process I was never taught", "knowledge", "severe", "social"),
+        ("I order a hostile city to surrender though nobody knows my name", "ability", "severe", "social"),
+    ]
+    for action, limit, risk, domain in cases:
+        result = s.api("turn", "--action", action, "--skill", "brawl", "--dc", "20",
+                       "--limit", limit, "--risk", risk, "--consequence", domain)
+        assessment = result.get("resolution", {}).get("attempt_assessment", {})
+        check(f"{limit} attempt remains an action", assessment.get("declared_action_allowed") is True,
+              str(result)[:160])
+        check(f"{limit} failure returns concrete stakes",
+              assessment.get("consequence", {}).get("domain") == domain, str(assessment)[:160])
+        if limit == "physics":
+            check("physical law survives the die roll", assessment.get("final_outcome") == "impossible",
+                  str(assessment))
+        if domain == "bodily":
+            check("bodily stakes demand anatomical resolution",
+                  "wound" in assessment.get("consequence", {}).get("required_followup", ""), "")
+    okay, report = s.audit()
+    check("the world survives reckless attempts", okay, report[-200:])
+    s.close()
+
+
+# ============================================================ SCENARIO 13
+def scenario_living_society():
+    """A shop changes hands while families, councils, and NPCs keep moving."""
+    print("\n[society] ownership, households, politics, and lives beyond the player")
+    s = Session("society")
+    before = s.api("society", "--place", "Siltmarket")
+    check("a city contains households including children", before.get("households", [{}])[0].get("children", 0) > 0,
+          str(before)[:160])
+    check("shops have owners, workers, stock, and politics",
+          all(b.get("owner") and b.get("staff", 0) and b.get("stock") and b.get("politics")
+              for b in before.get("businesses", [])), str(before.get("businesses")))
+    transfer = s.api("property", "--id", "prop_silt_stall9", "--transfer", "hh_quill",
+                     "--owner-type", "household", "--why", "inheritance witnessed at the Food Line",
+                     "--commit")
+    check("ownership changes only with a stated basis", transfer.get("committed") is True,
+          str(transfer))
+    elapsed = s.api("elapse", "--hours", "192", "--commit")
+    domains = {event["domain"] for event in elapsed.get("society_events", [])}
+    check("families and politics move while the player is absent", {"family", "politics"} <= domains,
+          str(domains))
+    check("named people think and act without waiting", "development" in domains, str(domains))
+    after = s.api("society", "--place", "Siltmarket")
+    check("world motion remains queryable canon", bool(after.get("recent_world_motion")), "")
+    okay, report = s.audit()
+    check("the evolving society remains relationally sound", okay, report[-200:])
+    s.close()
+
 SCENARIOS = {
     "firefight": scenario_firefight, "journey": scenario_journey, "wounds": scenario_wound_arc,
     "boarding": scenario_boarding, "conscience": scenario_conscience,
     "continuity": scenario_scene_and_continuity, "expansion": scenario_expansion,
     "death": scenario_death, "narration": scenario_narration,
     "economy": scenario_economy, "succession": scenario_succession,
+    "limits": scenario_hard_limits,
+    "society": scenario_living_society,
 }
 
 only = None

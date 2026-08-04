@@ -5,6 +5,10 @@ wiring the engine into agent frameworks, tool-calling APIs, and other runtimes.
 
 ## Contract
 
+The package and runtime both require Python 3.11 or newer. Keep the version in
+`pyproject.toml` synchronized with `wandering_age.__version__`; the regression suite
+checks both pieces of integration metadata.
+
 Every machine command follows the same shape:
 
 ```
@@ -38,6 +42,8 @@ as distance, elapsed time, combatant counts, and fall height reject negative val
 | `progression` | `--limit` | every skill's uncapped rank/XP/use record and recent action history |
 | `map` | `--place` | moving-world route graph, regions, city types, courses, and cultures |
 | `city` | `city` | city machinery, current course, districts, services, and cultural context |
+| `society` | `--place` | property, households, shops, politics, subgroups, developing NPCs, and recent world motion |
+| `property` | `--id`, `--transfer`, `--owner-type`, `--why`, `--commit` | inspect or transfer a claim with provenance |
 | `rig` | `--acquire`, `--fuel`, `--commit` | preview or acquire the owned vehicle, fuel state, damage systems, and upgrades |
 | `travel` | `--region`, `--origin`, `--destination`, `--commit` | one real travel day, route, supplies, fuel, navigation, weather, and encounter |
 
@@ -49,6 +55,19 @@ any other model without API keys, endpoints, or adapter configuration. Every com
 consequential skill action earns individual experience; thresholds scale algorithmically
 and ranks have no ceiling. An unknown skill returns a ready Forge definition workflow so
 the narrative can expand the skill catalogue without silently canonising a typo.
+
+For explicit zero-friction adoption, repeat the unknown-skill turn with `--learn --commit`.
+The engine infers a governing attribute from canonical attributes (or validates
+`--attribute`), writes Forge provenance, creates rank and experience rows, and resolves the
+same action. Never use `--learn` to conceal a typo; without it, unknown names remain previews.
+
+All actions may be attempted; outcomes are not guaranteed. For an action crossing a hard
+boundary, pass `turn --limit ability`, `--limit knowledge`, or `--limit physics`, together
+with `--risk routine|dangerous|severe|lethal` and an honest `--consequence` domain.
+Physical impossibility remains impossible even on a natural 20. The returned
+`attempt_assessment` preserves the attempt and scales the world's response. Serious bodily
+consequences require a real `wound` or `shoot`
+follow-up; never turn a consequence prompt into invented anatomy or arbitrary death.
 
 Use `map` before route travel: this world is mobile, so its canonical map is a route graph
 plus each city's current course rather than false fixed coordinates. Committed `travel`
@@ -77,9 +96,23 @@ succession, then runs SQLite integrity checks and the complete world audit on ev
 Parallel writers never share a database. Use `--keep <directory>` only when failed campaign
 files are needed for diagnosis.
 
+For multi-port stress, run `python3 tools/stress.py --ports 8 --cycles 6`. Each port is a
+real isolated campaign database driven concurrently through skill learning, committed turns,
+society reads, elapsed world motion, ownership transfer, SQLite integrity, and the complete
+audit. Increase both values for deep release testing; ports must never share a writer database.
+
+Committed `elapse` calls also advance the living society. Households respond to material
+pressure, political bodies gain or lose legitimacy, and NPCs pursue their own stated aims
+and record new insights. These changes appear in `society_events` and `world_pulses`; do not
+erase them because the player was elsewhere. Use `society --place` before scenes involving
+ownership, families, shops, children, factions, or local politics. Property changes require
+`property --why` and remain previews until `--commit`.
+
 Do not commit generated binary artifacts. `book/*.pdf`, `book/*.epub`, and repository ZIP
 archives are ignored so pull requests remain text-reviewable. Regenerate local book exports
 with `python3 wa book`; keep the generator and HTML output as the reviewable sources.
+The HTML is the canonical complete edition with searchable full-registry and alphabetical
+indexes; PDF and EPUB must be generated from that same document rather than maintained by hand.
 
 ## Forge subcommands (world growth)
 
@@ -151,7 +184,7 @@ WANDERING_AGE_DB=/srv/games/ashfall.db python3 wa status
 
 ## Context management
 
-The encyclopedia is 125,000 characters and will not fit alongside a conversation. Generate
+The complete encyclopedia is roughly 800,000 characters and will not fit alongside a conversation. Generate
 the briefing pack instead:
 
 ```bash

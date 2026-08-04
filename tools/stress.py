@@ -13,12 +13,17 @@ import subprocess
 import sys
 import tempfile
 import threading
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "src"))
 from wandering_age.paths import DB_PATH, SQL_DUMP  # noqa: E402
 
 FAIL, PASS = [], []
+PORTS = int(sys.argv[sys.argv.index("--ports") + 1]) if "--ports" in sys.argv else 8
+CYCLES = int(sys.argv[sys.argv.index("--cycles") + 1]) if "--cycles" in sys.argv else 6
+if PORTS < 1 or CYCLES < 1:
+    raise SystemExit("--ports and --cycles must be positive")
 
 
 def check(name, condition, detail=""):
@@ -66,7 +71,12 @@ hab = con.execute("SELECT count FROM habituation WHERE act='kill_stranger'").fet
 logged = con.execute("SELECT COUNT(*) FROM conscience_log WHERE victim='stress test'").fetchone()[0]
 con.close()
 check("committed act moved sanity", san == d["sanity"]["after"], f"{san} vs {d['sanity']['after']}")
-check("committed act incremented habituation", hab == 5, f"habituation={hab}")
+origin_con = sqlite3.connect(DB_PATH)
+origin_hab = origin_con.execute(
+    "SELECT count FROM habituation WHERE act='kill_stranger'").fetchone()[0]
+origin_con.close()
+check("committed act incremented habituation", hab == origin_hab + 1,
+      f"habituation={hab}, expected {origin_hab + 1}")
 check("committed act wrote to conscience_log", logged == 1)
 
 d2, _, _ = api("wound", "--location", "thigh", "--mechanism", "gunshot", "--commit", db=scratch)
@@ -180,13 +190,79 @@ check("situation inference is deterministic",
       [m["modifier"] for m in s1["inferred_modifiers"]] ==
       [m["modifier"] for m in s2["inferred_modifiers"]])
 
-# ---------------------------------------------------------------- 7. no leakage
-print("\n[7] final state check")
+# ---------------------------------------------------------------- 7. isolated concurrent writer ports
+print(f"\n[7] {PORTS} isolated writer ports x {CYCLES} living-world cycles")
+port_root = tempfile.mkdtemp(prefix="wa_ports_")
+
+
+def writer_port(index):
+    db = os.path.join(port_root, f"port_{index}.db")
+    shutil.copy(DB_PATH, db)
+    calls = 0
+    learned = f"portcraft_{index}"
+    result, code, err = api(
+        "turn", "--action", f"I learn the maintenance rhythm of port {index}",
+        "--skill", learned, "--attribute", "mechanical_prowess", "--learn", "--commit",
+        db=db)
+    calls += 1
+    if code or not result or not result.get("ok"):
+        return {"port": index, "error": f"learn failed: {err or result}"}
+    for cycle in range(CYCLES):
+        for args in (
+            ("society", "--place", "Siltmarket"),
+            ("turn", "--action", f"I service coupling {cycle} under load",
+             "--skill", learned, "--dc", "14", "--commit"),
+            ("elapse", "--hours", "24", "--commit"),
+        ):
+            payload, code, err = api(*args, db=db)
+            calls += 1
+            if code or not payload or not payload.get("ok"):
+                return {"port": index, "error": f"{' '.join(args)}: {err or payload}"}
+    transfer, code, err = api(
+        "property", "--id", "prop_silt_stall9", "--transfer", "hh_quill",
+        "--owner-type", "household", "--why", f"port {index} witnessed inheritance",
+        "--commit", db=db)
+    calls += 1
+    if code or not transfer or not transfer.get("committed"):
+        return {"port": index, "error": f"property transfer failed: {err or transfer}"}
+    con = sqlite3.connect(db)
+    integrity = con.execute("PRAGMA integrity_check").fetchone()[0]
+    pulses = con.execute("SELECT COUNT(*) FROM world_pulses").fetchone()[0]
+    xp = con.execute("SELECT attempts FROM skill_experience WHERE skill=?", (learned,)).fetchone()[0]
+    owner = con.execute("SELECT owner_id FROM properties WHERE id='prop_silt_stall9'").fetchone()[0]
+    con.close()
+    env = dict(os.environ, PYTHONPATH=os.path.join(ROOT, "src"), WANDERING_AGE_DB=db)
+    audit = subprocess.run([sys.executable, os.path.join(ROOT, "tools", "audit.py")],
+                           capture_output=True, text=True, cwd=ROOT, env=env)
+    return {"port": index, "calls": calls, "integrity": integrity,
+            "audit": audit.returncode, "pulses": pulses, "attempts": xp, "owner": owner}
+
+
+port_results = []
+with ThreadPoolExecutor(max_workers=min(PORTS, 16)) as pool:
+    futures = [pool.submit(writer_port, index) for index in range(PORTS)]
+    for future in as_completed(futures):
+        port_results.append(future.result())
+check("all isolated writer ports completed without API failure",
+      all("error" not in result for result in port_results), str(port_results[:2]))
+check("every writer database passes SQLite integrity",
+      all(result.get("integrity") == "ok" for result in port_results), str(port_results))
+check("every evolved port passes the complete world audit",
+      all(result.get("audit") == 0 for result in port_results), str(port_results))
+check("every port persisted society motion, progression, and ownership",
+      all(result.get("pulses", 0) >= CYCLES and result.get("attempts") == CYCLES + 1
+          and result.get("owner") == "hh_quill" for result in port_results), str(port_results))
+check(f"{PORTS * (CYCLES * 3 + 2)} multi-port API calls completed",
+      sum(result.get("calls", 0) for result in port_results) == PORTS * (CYCLES * 3 + 2))
+
+# ---------------------------------------------------------------- 8. no leakage
+print("\n[8] final state check")
 check("live campaign identical to when this started", full_fingerprint() == origin,
       "the harness mutated the real campaign")
 shutil.rmtree(work, ignore_errors=True)
 shutil.rmtree(rebuild_dir, ignore_errors=True)
 shutil.rmtree(fresh_dir, ignore_errors=True)
+shutil.rmtree(port_root, ignore_errors=True)
 
 print("\n" + "=" * 62)
 print(f"{len(PASS)} passed, {len(FAIL)} failed")

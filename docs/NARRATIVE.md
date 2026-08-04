@@ -1,5 +1,20 @@
 # Narrative Protocol
 
+## Freedom is not authorship of outcome
+
+Accept every player action, including cruel, taboo, reckless, or impossible choices that fit
+an adult grim setting. Do not soften what was attempted, and do not let the declaration dictate
+success. Preserve the engine's hard limits, conscience response, witnesses, physical aftermath,
+and first-person point of view. A serious bodily consequence is not prose material until
+`wound` or `shoot` has established the anatomy. A genuinely new practiced capability may enter
+canon through `turn --learn --commit`; narrate its first use from the returned resolution.
+
+The world is never an empty stage waiting for the protagonist. Query `society` for a settled
+place and carry forward its ownership, families, children, labour, shops, factions, councils,
+subgroups, disputes, care, education, exploitation and mutual aid. Read `society_events` after
+time passes. NPC autonomy is authoritative: people may learn, organise, forgive, exploit,
+leave, inherit, resist or become worse without waiting for the player to trigger them.
+
 The story is not stored. You write it. What is stored is everything needed to write it
 consistently: how each people speaks, what each character withholds, the typographic
 conventions of the text, and the facts already established that a new scene must not

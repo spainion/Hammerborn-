@@ -8,9 +8,9 @@ import os
 import sqlite3
 import sys
 
-if sys.version_info < (3, 9):
+if sys.version_info < (3, 11):
     raise SystemExit(
-        f"The Wandering Age needs Python 3.9 or newer (found {sys.version.split()[0]})."
+        f"The Wandering Age needs Python 3.11 or newer (found {sys.version.split()[0]})."
     )
 
 # src/wandering_age/paths.py -> repo root is two levels up from this file's dir

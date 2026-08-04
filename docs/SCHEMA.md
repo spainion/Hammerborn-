@@ -38,6 +38,9 @@
 | `upbringings` | 8 upbringings, including how they met their first death |
 | `formative_events` | 8 events that reshape how acts land |
 | `attributes`, `skills`, `skill_ranks`, `traits`, `progression` | Character capability |
+| `properties`, `households`, `businesses` | Ownership, families, dependants, shops, labour and material claims |
+| `political_bodies`, `social_groups` | Civic power, factions, subgroups, legitimacy and opposition |
+| `npc_development`, `world_pulses` | Independent choices, intellectual change and persisted world motion |
 
 ## Conscience
 | Table | Purpose |

@@ -1227,6 +1227,153 @@ def test_parallel_campaign_soak_uses_isolated_real_databases():
                for item in report["campaigns"])
 
 
+def test_declared_python_floor_and_package_versions_stay_aligned():
+    """Packaging, runtime diagnostics, and the exported version are one contract."""
+    import tomllib
+    import wandering_age
+
+    with open(os.path.join(ROOT, "pyproject.toml"), "rb") as project_file:
+        project = tomllib.load(project_file)
+    assert tuple(project["project"]["requires-python"].strip(">=").split(".")) == ("3", "11")
+    assert project["project"]["version"] == wandering_age.__version__
+
+
+def test_impossible_action_is_attempted_but_luck_cannot_break_physics():
+    result, code = _api(
+        "turn", "--action", "I jump from the ground onto the cloud-city unaided",
+        "--skill", "brawl", "--dc", "5", "--limit", "physics", "--risk", "lethal",
+        "--consequence", "bodily")
+    assert code == 0
+    resolution = result["resolution"]
+    assert resolution["outcome"] == "impossible"
+    assessment = resolution["attempt_assessment"]
+    assert assessment["declared_action_allowed"] is True
+    assert assessment["declared_result_possible"] is False
+    assert assessment["consequence"]["severity"] == "potentially_fatal"
+    assert "wound" in assessment["consequence"]["required_followup"]
+
+
+def test_untrained_knowledge_cannot_be_created_by_a_lucky_roll():
+    result, code = _api(
+        "turn", "--action", "I derive the sealed Guild resonator process from memory",
+        "--skill", "brawl", "--dc", "5", "--limit", "knowledge", "--risk", "severe",
+        "--consequence", "social")
+    assert code == 0
+    assessment = result["resolution"]["attempt_assessment"]
+    assert assessment["final_outcome"] in {"failure", "fumble"}
+    assert "lacks the trained knowledge" in assessment["reason"]
+    assert assessment["consequence"]["action_still_attempted"] is True
+    assert assessment["consequence"]["domain"] == "social"
+    assert "required_followup" not in assessment["consequence"]
+
+
+def test_unknown_skill_can_be_learned_and_used_atomically():
+    with tempfile.TemporaryDirectory() as tmp:
+        db = os.path.join(tmp, "learning.db")
+        shutil.copy(os.path.join(ROOT, "db", "wandering_age.db"), db)
+        env = dict(os.environ, WANDERING_AGE_DB=db)
+        proc = subprocess.run(
+            [sys.executable, os.path.join(ROOT, "wa"), "api", "turn",
+             "--action", "I translate semaphore clicks through a hull plate",
+             "--skill", "hull_sign", "--learn", "--commit", "--dc", "11"],
+            cwd=ROOT, env=env, capture_output=True, text=True)
+        result = json.loads(proc.stdout)
+        assert proc.returncode == 0 and result["resolution"]["skill"] == "hull_sign"
+        canonical = {"strength", "agility", "endurance", "intelligence", "perception",
+                     "mechanical_prowess", "steam_mastery", "aetheric_affinity"}
+        assert result["learned_skill"]["skill"]["attr"] in canonical
+        con = __import__("sqlite3").connect(db)
+        counts = con.execute("""SELECT
+          (SELECT COUNT(*) FROM skills WHERE id='hull_sign'),
+          (SELECT COUNT(*) FROM skill_ranks WHERE skill='hull_sign'),
+          (SELECT COUNT(*) FROM skill_experience WHERE skill='hull_sign'),
+          (SELECT COUNT(*) FROM forge_log WHERE row_key='hull_sign'),
+          (SELECT COUNT(*) FROM action_history WHERE skill='hull_sign')""").fetchone()
+        con.close()
+        assert counts == (1, 1, 1, 1, 1)
+
+
+def test_encyclopedia_indexes_every_registry_table():
+    proc = subprocess.run([sys.executable, os.path.join(ROOT, "wa"), "book", "--html"],
+                          cwd=ROOT, capture_output=True, text=True)
+    assert proc.returncode == 0
+    with open(os.path.join(ROOT, "book", "wandering_age_encyclopedia.html"),
+              encoding="utf-8") as book_file:
+        book = book_file.read()
+    con = __import__("sqlite3").connect(os.path.join(ROOT, "db", "wandering_age.db"))
+    tables = [row[0] for row in con.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")]
+    con.close()
+    assert all(f'id="table-{table}"' in book for table in tables)
+    assert "Complete Registry" in book and "Alphabetical Index" in book
+    assert "registry-search" in book and "@media print" in book
+
+
+def test_living_society_covers_ownership_families_politics_and_new_city_types():
+    con = __import__("sqlite3").connect(os.path.join(ROOT, "db", "wandering_age.db"))
+    assert con.execute("SELECT COUNT(*) FROM properties").fetchone()[0] >= 4
+    assert con.execute("SELECT SUM(children) FROM households").fetchone()[0] >= 10
+    assert con.execute("SELECT COUNT(*) FROM businesses").fetchone()[0] >= 4
+    assert con.execute("SELECT COUNT(*) FROM political_bodies").fetchone()[0] >= 4
+    assert con.execute("SELECT COUNT(*) FROM social_groups").fetchone()[0] >= 4
+    families = {row[0] for row in con.execute(
+        "SELECT type_id FROM taxonomy WHERE domain='locomotion'")}
+    assert {"caravan", "raft", "cable"} <= families
+    assert con.execute("SELECT COUNT(*) FROM cities WHERE family IN ('caravan','raft','cable')").fetchone()[0] == 3
+    con.close()
+
+
+def test_society_evolves_during_real_elapsed_time_and_npcs_develop():
+    with tempfile.TemporaryDirectory() as tmp:
+        db = os.path.join(tmp, "society.db")
+        shutil.copy(os.path.join(ROOT, "db", "wandering_age.db"), db)
+        env = dict(os.environ, WANDERING_AGE_DB=db)
+        proc = subprocess.run(
+            [sys.executable, os.path.join(ROOT, "wa"), "api", "elapse",
+             "--hours", "192", "--commit"], cwd=ROOT, env=env,
+            capture_output=True, text=True)
+        elapsed = json.loads(proc.stdout)
+        assert proc.returncode == 0 and len(elapsed["society_events"]) >= 8
+        assert {event["domain"] for event in elapsed["society_events"]} >= {
+            "politics", "family", "development"}
+        con = __import__("sqlite3").connect(db)
+        assert con.execute("SELECT COUNT(*) FROM world_pulses").fetchone()[0] == len(elapsed["society_events"])
+        assert con.execute("SELECT COUNT(*) FROM npc_development WHERE last_change_day>1").fetchone()[0] >= 2
+        con.close()
+
+
+def test_property_transfer_is_previewable_and_persists_a_claim_basis():
+    with tempfile.TemporaryDirectory() as tmp:
+        db = os.path.join(tmp, "property.db")
+        shutil.copy(os.path.join(ROOT, "db", "wandering_age.db"), db)
+        env = dict(os.environ, WANDERING_AGE_DB=db)
+        args = [sys.executable, os.path.join(ROOT, "wa"), "api", "property",
+                "--id", "prop_silt_stall9", "--transfer", "hh_quill",
+                "--owner-type", "household", "--why", "inheritance witnessed at the Food Line"]
+        preview = subprocess.run(args, cwd=ROOT, env=env, capture_output=True, text=True)
+        assert preview.returncode == 0 and json.loads(preview.stdout)["committed"] is False
+        con = __import__("sqlite3").connect(db)
+        assert con.execute("SELECT owner_id FROM properties WHERE id='prop_silt_stall9'").fetchone()[0] == "mara_quill"
+        con.close()
+        committed = subprocess.run(args + ["--commit"], cwd=ROOT, env=env,
+                                   capture_output=True, text=True)
+        assert committed.returncode == 0
+        con = __import__("sqlite3").connect(db)
+        assert con.execute("SELECT owner_type,owner_id FROM properties WHERE id='prop_silt_stall9'").fetchone() == ("household", "hh_quill")
+        assert con.execute("SELECT COUNT(*) FROM world_pulses WHERE domain='ownership'").fetchone()[0] == 1
+        con.close()
+
+
+def test_property_transfer_refuses_an_owner_the_world_does_not_contain():
+    result, code = _api(
+        "property", "--id", "prop_silt_stall9", "--transfer", "invented_owner",
+        "--owner-type", "person", "--why", "unsupported assertion", "--commit")
+    assert code == 1 and result["error"] == "unknown person owner 'invented_owner'"
+    con = __import__("sqlite3").connect(os.path.join(ROOT, "db", "wandering_age.db"))
+    assert con.execute("SELECT owner_id FROM properties WHERE id='prop_silt_stall9'").fetchone()[0] == "mara_quill"
+    con.close()
+
+
 if __name__ == "__main__":
     fns = [(n, f) for n, f in sorted(globals().items()) if n.startswith("test_")]
     failed = 0

@@ -1,5 +1,31 @@
 # System Reference
 
+## Open actions and emergent skills
+
+There is no restricted action list. The character may attempt any declared act; physics,
+knowledge, capability, risk, and the world's response determine the result. Use `turn`
+limits for hard boundaries and resolve serious bodily consequences through the anatomical
+commands rather than narration.
+
+Skills are likewise open-ended. An unknown skill returns a non-mutating definition preview.
+`turn --learn --commit` explicitly adopts it, chooses or validates one of the live character
+attributes, creates rank and experience state, records Forge provenance, and resolves the
+originating action. Player-generated expertise therefore enters the full engine immediately
+without silently accepting typos.
+
+## Living society and ownership
+
+Property is a persisted claim, not an inventory label. Every registered property states its
+place, use, owner type and identity, occupants, value, condition, claim basis, income, and
+social complication. Transfers are previewable and require a stated basis—sale, inheritance,
+gift, seizure, or judgement—before commitment.
+
+`society --place` assembles households, children and dependants, shops and workers, political
+bodies, factions, subgroups, developing named people, and recent autonomous events. Committed
+elapsed days change household pressure and political legitimacy and let named people act on
+their aspirations and revise their recorded insights. The resulting `world_pulses` are canon
+even when the player was absent.
+
 ## Resolution
 
 All checks are `d20 + attribute modifier (+ skill rank) vs a difficulty class`.
@@ -14,8 +40,9 @@ The modifier is `(score - 10) // 2`.
 | Very hard | 17 |
 | Heroic | 20 |
 
-A natural 20 is a critical success with a bonus detail. A natural 1 is a fumble with a
-complication. Opposed actions have both sides roll, ties going to the defender. Attempting
+A natural 20 is a critical success within what physics, knowledge and ability permit; it
+never overrides a declared hard limit. A natural 1 is a fumble with a complication.
+Opposed actions have both sides roll, ties going to the defender. Attempting
 more than one action in a beat costs -2 per extra action.
 
 Chases resolve on the difference in vehicle speed class, not raw agility. On foot against

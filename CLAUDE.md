@@ -81,6 +81,19 @@ Consequences are queued with a delay and surface through `wa api elapse` when th
 due — kin learn of a death in 1d6+2 days, a witness starts a rumour within the week, a
 bounty is posted at a lawful port within two. You do not have to remember; the world does.
 
+The ordinary world moves too. Before writing a settled scene, query its living structure:
+
+```bash
+wa api society --place "The Many Mile"
+wa api property --id prop_mile_rig17
+```
+
+This returns owners and claims, households including children and dependants, shops and
+workers, political bodies, factions and subgroups, and named people whose beliefs and aims
+develop while time passes. A committed `elapse` returns their independent actions under
+`society_events`. Never freeze them until the player looks, and never treat children as
+scenery or miniature adults.
+
 ## Start of session
 
 Run these three commands and read the output before writing a word of fiction:
@@ -111,6 +124,13 @@ and in the database.
 4. **Apply consequences** through the engine so they persist.
 5. **Narrate the result** in first person, present tense, sensory and specific.
 6. **Offer numbered options** and always allow free-form action.
+
+Never reject an action merely because it is reckless or strange. If the intended result
+exceeds the character, their knowledge, or physical law, call `turn` with `--limit ability`,
+`--limit knowledge`, or `--limit physics` and set an honest `--risk` and `--consequence`.
+The attempt occurs; the impossible result does not. A natural 20 is not magic. When the
+returned consequence requires bodily trauma, resolve it through `wound` or `shoot` before
+describing injury or death.
 
 ### Commands you will use constantly
 
@@ -163,6 +183,18 @@ If something in your scene did not match, add the phrase rather than working aro
 ```bash
 wa api forge define --table modifier_cues --data '{"modifier":"footing_treacherous","phrase":"slick with condenser runoff"}'
 ```
+
+If the player's action genuinely introduces a new skill, learn and use it without leaving
+the turn loop:
+
+```bash
+wa api turn --action "I decode tread knocks through the hull" --skill hull_sign \
+  --learn --commit
+```
+
+The engine selects only a real character attribute, creates progression records, logs Forge
+provenance, and resolves the action. Unknown skills without `--learn` remain non-mutating
+previews so a misspelling never becomes canon.
 
 ## Traits apply themselves
 

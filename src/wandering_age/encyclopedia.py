@@ -26,6 +26,12 @@ CSS = """
 body { font-family: Georgia, 'Times New Roman', serif; font-size: 10.5pt; line-height: 1.55; color: #241c14;
        background: #fdfaf4; margin: 0; }
 .book { max-width: 780px; margin: 0 auto; padding: 24px; }
+.reader-tools { position: sticky; top: 0; z-index: 4; padding: 10px 14px; background: rgba(36,28,20,.96);
+                color: #fdfaf4; display: flex; gap: 10px; align-items: center; }
+.reader-tools label { font-size: 9pt; letter-spacing: 1px; text-transform: uppercase; }
+.reader-tools input { flex: 1; min-width: 120px; padding: 7px 9px; border: 1px solid #8a7558;
+                      background: #fdfaf4; color: #241c14; }
+.reader-tools a { color: #f0d9ad; text-decoration: none; }
 h1.title { font-size: 34pt; letter-spacing: 2px; text-align: center; margin: 90px 0 6px;
            text-transform: uppercase; font-weight: normal; border: none; }
 .subtitle { text-align: center; font-style: italic; color: #6b5a44; font-size: 13pt; margin-bottom: 8px; }
@@ -58,6 +64,20 @@ td.num { text-align: right; white-space: nowrap; color: #5a4a36; }
 .toc .num { color: #8a7558; margin-right: 6px; }
 .quote { font-style: italic; color: #5a4a36; margin: 4px 0 8px 12px; }
 .dead { text-decoration: line-through; color: #8a7558; }
+.registry-section { scroll-margin-top: 58px; }
+.registry-table { display: block; overflow-x: auto; page-break-inside: auto; }
+.registry-table tr { page-break-inside: avoid; }
+.registry-table th, .registry-table td { min-width: 7rem; overflow-wrap: anywhere; }
+.alpha-nav { display: flex; flex-wrap: wrap; gap: 6px; margin: 12px 0; }
+.alpha-nav a { border: 1px solid #c9bda6; padding: 2px 7px; text-decoration: none; color: #4a3c2c; }
+.index-list { columns: 3; column-gap: 22px; }
+.index-list div { break-inside: avoid; margin: 0 0 4px; }
+.index-list a { color: #4a3c2c; text-decoration: none; }
+.muted { color: #7a6a55; }
+@media (max-width: 700px) { .book { padding: 14px; } .toc, .index-list { columns: 1; }
+  table { font-size: 8.5pt; } h1.title { margin-top: 42px; font-size: 27pt; } }
+@media print { .reader-tools { display: none; } .book { max-width: none; padding: 0; }
+  a { color: inherit; text-decoration: none; } }
 """
 
 P = []
@@ -77,13 +97,15 @@ chapters = [
  ("VII","Faction Technology"), ("VIII","Regions, Routes and Weather"), ("IX","The Economy"),
  ("X","Medicine and Trauma"), ("XI","Peoples, Bloodlines and Conscience"), ("XII","The Practice of Violence"),
  ("XIII","Persons of Record"), ("XIV","Glossary"),
+ ("XV","Character, Skills and Resolution"), ("XVI","Complete Registry"),
+ ("XVII","Alphabetical Index"),
 ]
 w('<h1 class="nobreak">Contents</h1><div class="toc">')
-for n, t in chapters: w(f'<div><span class="num">{n}</span>{e(t)}</div>')
+for n, t in chapters: w(f'<div><a href="#chapter-{n.lower()}"><span class="num">{n}</span>{e(t)}</a></div>')
 w('</div>')
 
 def chapter(num, title, lead=None):
-    w(f'<h1><span class="chapno">Chapter {num}</span><br>{e(title)}</h1>')
+    w(f'<h1 id="chapter-{str(num).lower()}"><span class="chapno">Chapter {num}</span><br>{e(title)}</h1>')
     if lead: w(f'<p class="lead">{e(lead)}</p>')
 
 # ------------------------------------------------------------------ I HISTORY
@@ -307,13 +329,104 @@ for r in q("SELECT * FROM terms ORDER BY category, term"):
         cur = r["category"]; w(f'<h2>{e(cur.title())}</h2>')
     w(f'<div class="entry"><span class="name">{e(r["term"])}.</span> {e(r["definition"])}</div>')
 
+# ------------------------------------------------------------------ XV CHARACTER AND SKILLS
+chapter("XV", "Character, Skills and Resolution",
+        "What a person can do, what governs the attempt, and how practice becomes expertise.")
+w('<h2>Attributes</h2><p>Attributes describe the body and mind that exist in this world. '
+  'Every skill names exactly one governing attribute; identity, wounds, survival and scene '
+  'conditions then modify the attempt without replacing that foundation.</p>')
+w('<table><tr><th>Attribute</th><th>Current score</th><th>Modifier</th></tr>')
+for r in q("SELECT * FROM attributes ORDER BY attr"):
+    score = int(r["score"]); mod = (score - 10) // 2
+    w(f'<tr><td><b>{e(r["attr"].replace("_", " ").title())}</b></td>'
+      f'<td class="num">{score}</td><td class="num">{mod:+d}</td></tr>')
+w('</table><h2>Skills and Practice</h2>')
+w('<p>Skills are uncapped. A consequential committed use earns experience whether it succeeds '
+  'or fails. A player-created skill can enter canon during the same committed turn; the engine '
+  'assigns only a real character attribute and creates its rank and experience records atomically.</p>')
+w('<table><tr><th>Skill</th><th>Attribute</th><th>Rank</th><th>Practice</th><th>Example difficulties</th></tr>')
+for r in q("""SELECT s.*,COALESCE(sr.rank,0) rank,COALESCE(se.xp,0) xp
+              FROM skills s LEFT JOIN skill_ranks sr ON sr.skill=s.id
+              LEFT JOIN skill_experience se ON se.skill=s.id ORDER BY s.id"""):
+    w(f'<tr><td><b>{e(r["id"].replace("_", " ").title())}</b><br>{e(r["description"])}</td>'
+      f'<td>{e(r["attr"].replace("_", " "))}</td><td class="num">{r["rank"]}</td>'
+      f'<td class="num">{r["xp"]} XP</td><td>{e(r["example_dcs"])}</td></tr>')
+w('</table><h2>Freedom and Consequence</h2>')
+w('<div class="box"><div class="h">Every action is allowable</div><p>A player may attempt '
+  'anything, including acts that are reckless, cruel, self-destructive or physically impossible. '
+  'Permission to attempt is not permission to dictate the result. Physics does not yield to a '
+  'natural twenty; ignorance does not become expertise; severe bodily outcomes pass through the '
+  'anatomy and wound engines before the narrator describes them.</p></div>')
+
+# ------------------------------------------------------------------ XVI COMPLETE REGISTRY
+chapter("XVI", "Complete Registry",
+        "Every table and every canonical record, presented as a searchable technical appendix.")
+table_names = [r[0] for r in q("""SELECT name FROM sqlite_master WHERE type='table'
+                                AND name NOT LIKE 'sqlite_%' ORDER BY name""")]
+w(f'<p>This edition indexes <b>{len(table_names)} tables</b>. Each section gives its fields and '
+  'complete current contents; empty tables remain listed so absence is visible rather than silent.</p>')
+index_entries = []
+for table_name in table_names:
+    safe_name = ''.join(ch if ch.isalnum() or ch == '_' else '_' for ch in table_name)
+    columns = [dict(name=r[1], type=r[2] or "TEXT", pk=bool(r[5]))
+               for r in q(f'PRAGMA table_info("{table_name}")')]
+    records = q(f'SELECT * FROM "{table_name}"').fetchall()
+    title = table_name.replace('_', ' ').title()
+    w(f'<section class="registry-section" id="table-{safe_name}" data-search="{e(title.lower())}">')
+    w(f'<h2>{e(title)} <span class="muted">({len(records)} records)</span></h2>')
+    field_text = '; '.join(f'{c["name"]} ({c["type"]}{", primary key" if c["pk"] else ""})'
+                          for c in columns)
+    w(f'<p class="lead">Canonical {e(title.lower())} registry. Fields: {e(field_text)}.</p>')
+    if records:
+        w('<table class="registry-table"><thead><tr>' +
+          ''.join(f'<th>{e(c["name"].replace("_", " "))}</th>' for c in columns) +
+          '</tr></thead><tbody>')
+        for number, record in enumerate(records, 1):
+            row_id = f'table-{safe_name}-row-{number}'
+            w(f'<tr id="{row_id}">' + ''.join(f'<td>{e(record[c["name"]])}</td>' for c in columns) + '</tr>')
+            values = [str(record[c["name"]]).strip() for c in columns
+                      if record[c["name"]] not in (None, "")]
+            label = next((v for v in values if not v.lstrip('-').replace('.', '', 1).isdigit()),
+                         f'{title} record {number}')
+            index_entries.append((label, title, row_id))
+        w('</tbody></table>')
+    else:
+        w('<p class="muted">No current records.</p>')
+    w('</section>')
+
+# ------------------------------------------------------------------ XVII INDEX
+chapter("XVII", "Alphabetical Index",
+        "Names, concepts and records point directly to their authoritative registry entry.")
+letters = sorted({label[0].upper() if label and label[0].isalpha() else '#'
+                  for label, _, _ in index_entries})
+w('<nav class="alpha-nav" aria-label="Index letters">' +
+  ''.join(f'<a href="#index-{e(letter)}">{e(letter)}</a>' for letter in letters) + '</nav>')
+for letter in letters:
+    w(f'<h2 id="index-{e(letter)}">{e(letter)}</h2><div class="index-list">')
+    entries = sorted((item for item in index_entries
+                      if (item[0][0].upper() if item[0] and item[0][0].isalpha() else '#') == letter),
+                     key=lambda item: (item[0].casefold(), item[1]))
+    for label, source, anchor in entries:
+        w(f'<div><a href="#{e(anchor)}">{e(label)}</a> <span class="muted">— {e(source)}</span></div>')
+    w('</div>')
+
 w('<p class="imprint" style="margin-top:36px">Compiled from the Guild registry. '
   f'{sum(q(f"SELECT COUNT(*) FROM {t[0]}").fetchone()[0] for t in q("SELECT name FROM sqlite_master WHERE type=\'table\' AND name NOT LIKE \'sqlite_%\'"))} records.</p>')
 w('</div>')
 
+tools = ('<nav class="reader-tools" aria-label="Reader tools"><label for="registry-search">Find</label>'
+         '<input id="registry-search" type="search" placeholder="Filter registry sections" '
+         'aria-label="Filter registry sections"><a href="#chapter-i">Contents</a></nav>')
+script = """<script>
+const search=document.getElementById('registry-search');
+if(search){search.addEventListener('input',()=>{const term=search.value.trim().toLowerCase();
+document.querySelectorAll('.registry-section').forEach(section=>{
+section.hidden=Boolean(term)&&!section.textContent.toLowerCase().includes(term);});});}
+</script>"""
 doc = ("<!DOCTYPE html><html lang='en'><head><meta charset='utf-8'>"
+       "<meta name='viewport' content='width=device-width,initial-scale=1'>"
        "<title>The Wandering Age - Encyclopedia</title>"
-       f"<style>{CSS}</style></head><body>{''.join(P)}</body></html>")
+       f"<style>{CSS}</style></head><body>{tools}{''.join(P)}{script}</body></html>")
 from wandering_age.paths import BOOK_DIR
 import os as _os
 _html=_os.path.join(BOOK_DIR,"wandering_age_encyclopedia.html")

@@ -90,7 +90,8 @@ def advance_world_days(con, days: int) -> dict:
     """Advance the calendar and every unresolved hook through one shared path."""
     if days < 0:
         fail("time only runs forwards", "days must be zero or greater")
-    day = int(save_get(con, "day", 1)) + days
+    start_day = int(save_get(con, "day", 1))
+    day = start_day + days
     save_set(con, "day", day)
     expired = []
     for hook in rows(con, "SELECT * FROM hooks WHERE resolved=0 AND clock_days IS NOT NULL"):
@@ -98,7 +99,8 @@ def advance_world_days(con, days: int) -> dict:
         con.execute("UPDATE hooks SET elapsed=? WHERE id=?", (elapsed, hook["id"]))
         if hook["clock_days"] - elapsed <= 0:
             expired.append(hook["id"])
-    return {"day": day, "expired_clocks": expired}
+    society_events = _advance_society(con, start_day, day) if days else []
+    return {"day": day, "expired_clocks": expired, "society_events": society_events}
 
 
 # ----------------------------------------------------------------- commands
@@ -180,15 +182,18 @@ def _first_person_packet(con, action: str, resolution: dict | None, progression=
     endings = {"critical": "It happens cleanly, faster than thought.",
                "success": "It works. I have the next second to live with it.",
                "failure": "It does not work. The lost second is already gone.",
-               "fumble": "It goes wrong in my hands."}
+               "fumble": "It goes wrong in my hands.",
+               "impossible": "I try. The world does not bend for me."}
     violent = any(word in text.lower() for word in
                   ("fight", "fire", "shoot", "stab", "strike", "kill", "blade", "gun", "wound", "hit"))
     stress = (one(con, "SELECT first_person FROM stress_responses WHERE id='tunnel_vision'")
               if violent else None)
+    assessment = (resolution or {}).get("attempt_assessment")
     return {"perspective": "first_person", "tense": "present", "player_action": action,
             "first_person": f"{first}. {endings.get(outcome, 'I wait for what follows.')}",
             "perceived_fact": stress["first_person"] if stress else None,
-            "mechanical_outcome": outcome, "experience": progression,
+            "mechanical_outcome": outcome, "attempt_assessment": assessment,
+            "experience": progression,
             "instruction": ("Continue in first-person present. Flat, exact, physical. Use one "
                             "bodily detail, never an external view, and never alter the roll."),
             "adapter": "This packet works with any LLM directly; no provider configuration is required."}
@@ -428,6 +433,82 @@ def cmd_clock(con, a):
          "opponent_aimed_shots": int(total // 2.5)})
 
 
+RISK_SEVERITY = {"routine": 0, "dangerous": 1, "severe": 2, "lethal": 3}
+
+
+def _attempt_consequence(*, outcome: str, margin: int, risk: str, consequence: str) -> dict:
+    """Translate failure into consequences without inventing anatomical results."""
+    base = RISK_SEVERITY[risk]
+    escalation = 1 if outcome in {"fumble", "impossible"} or margin <= -10 else 0
+    level = min(3, base + escalation) if outcome not in {"success", "critical"} else 0
+    labels = ("none", "setback", "serious", "potentially_fatal")
+    bodily = level >= 2 and consequence == "bodily"
+    packet = {
+        "risk": risk, "domain": consequence, "level": level, "severity": labels[level],
+        "action_still_attempted": True,
+        "world_response": (
+            "The attempt succeeds without an additional consequence." if level == 0 else
+            "The world takes time, position, equipment, or safety in payment." if level == 1 else
+            f"The failure has serious consequences in the {consequence} domain; resolve them explicitly."),
+        "immutable": "Failure is not inaction: preserve the attempt and its consequence.",
+    }
+    if bodily:
+        packet["required_followup"] = (
+            "Call `wa api wound --location <actual location> --mechanism <actual mechanism> --commit` "
+            "or the relevant `shoot` command; do not invent injury, survival, or death.")
+    if level == 3:
+        packet["mortality"] = "Death is possible if the resolved trauma or elapsed bleeding reaches it."
+    return packet
+
+
+def _constrain_attempt(*, limit: str, risk: str, consequence: str, rank: int,
+                       total: int, dc: int, die: int,
+                       rolled_outcome: str) -> tuple[str, dict]:
+    """Apply hard ceilings without forbidding the character from trying."""
+    reason = None
+    outcome = rolled_outcome
+    if limit == "physics":
+        outcome = "impossible"
+        reason = "The declared result violates the world's physical laws; luck cannot make it happen."
+    elif limit == "knowledge" and rank <= 0:
+        outcome = "fumble" if die == 1 else "failure"
+        reason = "The character lacks the trained knowledge needed to produce the declared result."
+    elif limit == "ability" and total < dc:
+        outcome = "fumble" if die == 1 or dc - total >= 10 else "failure"
+        reason = "The attempt exceeds this character's present ability under these conditions."
+    assessment = {
+        "limit": limit, "declared_action_allowed": True,
+        "declared_result_possible": limit != "physics", "reason": reason,
+        "rolled_outcome": rolled_outcome, "final_outcome": outcome,
+        "consequence": _attempt_consequence(
+            outcome=outcome, margin=total - dc, risk=risk, consequence=consequence),
+    }
+    return outcome, assessment
+
+
+def _governing_attribute(con, requested: str | None, text: str) -> str:
+    """Choose only from the character's canonical attributes for a new skill."""
+    valid = {r["attr"] for r in con.execute("SELECT attr FROM attributes")}
+    if requested:
+        if requested not in valid:
+            fail(f"unknown governing attribute '{requested}'", "valid: " + ", ".join(sorted(valid)))
+        return requested
+    words = set(re.findall(r"[a-z]+", (text or "").lower()))
+    cues = {
+        "mechanical_prowess": {"machine", "repair", "build", "gear", "engine", "craft"},
+        "steam_mastery": {"steam", "boiler", "pressure", "valve", "tread"},
+        "aetheric_affinity": {"aether", "resonator", "cell", "technomancy"},
+        "intelligence": {"know", "study", "read", "reason", "plan", "language"},
+        "perception": {"find", "track", "aim", "notice", "search", "listen"},
+        "endurance": {"survive", "resist", "breathe", "march", "hunger", "pain"},
+        "strength": {"lift", "break", "wrestle", "strike", "force", "climb"},
+        "agility": {"dodge", "balance", "sneak", "jump", "ride", "move"},
+    }
+    scored = [(len(words & terms), attr) for attr, terms in cues.items() if attr in valid]
+    score, choice = max(scored, default=(0, "intelligence"))
+    return choice if score else ("intelligence" if "intelligence" in valid else sorted(valid)[0])
+
+
 def cmd_turn(con, a):
     """Resolve, narrate and optionally persist one player action end to end."""
     if a.advance_days < 0:
@@ -435,6 +516,7 @@ def cmd_turn(con, a):
     result = {"ok": True, "action": a.action, "committed": bool(a.commit),
               "resolution": None, "world": {}}
     progression = None
+    learned_skill = None
     if a.skill:
         sk = one(con,
                  "SELECT s.*, COALESCE(k.rank,0) rank FROM skills s "
@@ -443,18 +525,35 @@ def cmd_turn(con, a):
         if not sk:
             similar = rows(con, "SELECT id,attr,description FROM skills WHERE id LIKE ? LIMIT 5",
                            (f"%{a.skill}%",))
-            attr = a.attribute or "agility"
-            out({"ok": False, "error": f"no skill matching '{a.skill}'", "similar": similar,
-                 "adaptive_expansion": {
-                     "workflow": ["forge describe --table skills",
-                                  "forge similar --table skills --text ...",
-                                  "forge define --table skills --data ... --why ..."],
-                     "ready_data": {"id": re.sub(r"[^a-z0-9]+", "_", a.skill.lower()).strip("_"),
-                                    "name": a.skill.strip().title(), "attr": attr,
-                                    "description": a.action,
-                                    "example_dcs": "DC 8 routine; DC 11 pressured; DC 14 dangerous"},
-                     "note": "Define canon once through Forge; its rank and XP rows are automatic."
-                 }}, 1)
+            attr = _governing_attribute(con, a.attribute, f"{a.skill} {a.action}")
+            if a.learn:
+                if not a.commit:
+                    fail("learning a new skill requires --commit",
+                         "preview the proposed definition without --learn, or add --commit")
+                skill_id = re.sub(r"[^a-z0-9]+", "_", a.skill.lower()).strip("_")
+                from wandering_age.forge import learn_skill
+                try:
+                    learned_skill = learn_skill(
+                        con, skill_id=skill_id, attribute=attr,
+                        description=f"Learned through play: {a.action.strip()}",
+                        rationale=f"Player introduced and used '{a.skill}' during a committed turn")
+                except ValueError as ex:
+                    fail(str(ex), "choose a unique skill name and a canonical attribute")
+                sk = one(con,
+                         "SELECT s.*, COALESCE(k.rank,0) rank FROM skills s "
+                         "LEFT JOIN skill_ranks k ON k.skill=s.id WHERE s.id=?", (skill_id,))
+            else:
+                out({"ok": False, "error": f"no skill matching '{a.skill}'", "similar": similar,
+                     "adaptive_expansion": {
+                         "workflow": ["retry turn with --learn --commit to adopt the proposed skill",
+                                      "forge similar --table skills --text ...",
+                                      "forge define --table skills --data ... --why ..."],
+                         "ready_data": {"id": re.sub(r"[^a-z0-9]+", "_", a.skill.lower()).strip("_"),
+                                        "name": a.skill.strip().title(), "attr": attr,
+                                        "description": a.action,
+                                        "example_dcs": "DC 8 routine; DC 11 pressured; DC 14 dangerous"},
+                         "note": "Use --learn --commit for frictionless, explicit adoption; typos remain previews."
+                     }}, 1)
         attr = one(con, "SELECT * FROM attributes WHERE attr=?", (sk["attr"],))
         mod = modifier(attr["score"]) + sk["rank"]
         support = related_skill_modifiers(con, primary=sk["id"], action=a.action,
@@ -473,11 +572,16 @@ def cmd_turn(con, a):
         die = random.randint(1, 20)
         total = die + mod
         dc = a.dc if a.dc is not None else 11
-        outcome = ("critical" if die == 20 else "fumble" if die == 1
-                   else "success" if total >= dc else "failure")
+        rolled_outcome = ("critical" if die == 20 else "fumble" if die == 1
+                          else "success" if total >= dc else "failure")
+        outcome, assessment = _constrain_attempt(
+            limit=a.limit, risk=a.risk, consequence=a.consequence,
+            rank=sk["rank"], total=total, dc=dc,
+            die=die, rolled_outcome=rolled_outcome)
         result["resolution"] = {"skill": sk["id"], "die": die, "modifier": mod,
                                 "automatic_penalties": auto, "total": total, "dc": dc,
-                                "margin": total - dc, "outcome": outcome}
+                                "margin": total - dc, "outcome": outcome,
+                                "attempt_assessment": assessment}
         result["resolution"]["supporting_skills"] = support
         result["resolution"]["inferred_from_action"] = inferred
         result["resolution"]["identity_effects"] = identity
@@ -501,6 +605,8 @@ def cmd_turn(con, a):
             progression["committed"] = True
             con.commit()
         result["progression"] = progression
+        if learned_skill:
+            result["learned_skill"] = learned_skill
     if a.advance_days:
         if a.commit:
             result["world"].update(advance_world_days(con, a.advance_days))
@@ -650,6 +756,70 @@ def cmd_sleep(con, a):
     out(res)
 
 
+def _advance_society(con, start_day: int, end_day: int) -> list[dict]:
+    """Let households, institutions, shops and named people act while time passes."""
+    pulses = []
+    for day in range(start_day + 1, end_day + 1):
+        cities = rows(con, "SELECT city,hunger FROM city_state ORDER BY city")
+        hunger_by_place = {r["city"]: int(r["hunger"] or 0) for r in cities}
+        bodies = rows(con, "SELECT * FROM political_bodies ORDER BY id")
+        if bodies:
+            body = bodies[day % len(bodies)]
+            hunger = hunger_by_place.get(body["place"], 30)
+            delta = -1 if hunger >= 50 else 1 if day % 3 == 0 else 0
+            legitimacy = max(0, min(100, int(body["legitimacy"]) + delta))
+            con.execute("UPDATE political_bodies SET legitimacy=? WHERE id=?",
+                        (legitimacy, body["id"]))
+            action = ("loses public trust under material pressure" if delta < 0 else
+                      "wins a narrow measure of consent" if delta > 0 else
+                      "holds its coalition together without gaining ground")
+            consequence = f"legitimacy {body['legitimacy']} -> {legitimacy}; agenda: {body['agenda']}"
+            con.execute("INSERT INTO world_pulses(day,place,domain,actor,action,consequence) "
+                        "VALUES(?,?,?,?,?,?)",
+                        (day, body["place"], "politics", body["name"], action, consequence))
+            pulses.append({"day": day, "place": body["place"], "domain": "politics",
+                           "actor": body["name"], "action": action, "consequence": consequence})
+
+        households = rows(con, "SELECT * FROM households ORDER BY id")
+        if households:
+            household = households[(day * 3) % len(households)]
+            hunger = hunger_by_place.get(household["place"], 30)
+            pressure_delta = 1 if hunger >= 40 else -1 if day % 2 == 0 else 0
+            pressure = max(0, min(100, int(household["pressure"]) + pressure_delta))
+            con.execute("UPDATE households SET pressure=? WHERE id=?",
+                        (pressure, household["id"]))
+            if pressure_delta:
+                action = ("cuts consumption and calls in an obligation" if pressure_delta > 0
+                          else "repays a small debt and restores a relationship")
+                consequence = f"household pressure {household['pressure']} -> {pressure}"
+                con.execute("INSERT INTO world_pulses(day,place,domain,actor,action,consequence) "
+                            "VALUES(?,?,?,?,?,?)",
+                            (day, household["place"], "family", household["surname"],
+                             action, consequence))
+                pulses.append({"day": day, "place": household["place"], "domain": "family",
+                               "actor": household["surname"], "action": action,
+                               "consequence": consequence})
+
+        people = rows(con, "SELECT nd.*,n.name,n.loc FROM npc_development nd "
+                           "JOIN npcs n ON n.id=nd.npc ORDER BY nd.npc")
+        for person in people:
+            if day - int(person["last_change_day"]) < 7:
+                continue
+            insight = (f"On day {day}, experience tested the belief that {person['belief'].lower()}; "
+                       f"the unresolved aim remains to {person['aspiration'].lower()}.")
+            con.execute("UPDATE npc_development SET insight=?,last_change_day=? WHERE npc=?",
+                        (insight, day, person["npc"]))
+            consequence = f"new insight: {insight}"
+            con.execute("INSERT INTO world_pulses(day,place,domain,actor,action,consequence) "
+                        "VALUES(?,?,?,?,?,?)",
+                        (day, person["loc"], "development", person["name"],
+                         person["autonomy"], consequence))
+            pulses.append({"day": day, "place": person["loc"], "domain": "development",
+                           "actor": person["name"], "action": person["autonomy"],
+                           "consequence": consequence})
+    return pulses
+
+
 def cmd_elapse(con, a):
     """Pass time. Clocks tick, needs rise, wounds worsen. The engine's honest bookkeeping."""
     if not math.isfinite(a.hours) or a.hours <= 0:
@@ -670,9 +840,12 @@ def cmd_elapse(con, a):
     if a.commit:
         advanced = advance_world_days(con, whole_days)
         day = advanced["day"]
+        society_events = advanced["society_events"]
     else:
-        advanced = {"day": current_day + whole_days, "expired_clocks": []}
+        advanced = {"day": current_day + whole_days, "expired_clocks": [],
+                    "society_events": []}
         day = advanced["day"]
+        society_events = []
     # condition progression
     for r in con.execute("SELECT ac.condition, ac.day_applied FROM active_conditions ac"):
         elapsed = day - (r["day_applied"] or day)
@@ -709,13 +882,70 @@ def cmd_elapse(con, a):
     if a.commit:
         con.commit()
     v, _ = None, None
-    out({"ok": True, "hours_passed": hours, "events": events, "committed": bool(a.commit),
+    out({"ok": True, "hours_passed": hours, "events": events,
+         "society_events": society_events, "committed": bool(a.commit),
          "calendar": {"day": day, "hour_remainder": remainder_after,
                       "days_advanced": whole_days, "expired_clocks": advanced["expired_clocks"]},
          "hours_awake": save_get(con, "hours_awake"),
          "thirst_hours": save_get(con, "thirst_hours"),
          "hunger_hours": save_get(con, "hunger_hours"),
          "next": "call vitals to see the penalties this now imposes"})
+
+
+def cmd_society(con, a):
+    """Return the people and institutions that make a place continue without the player."""
+    place = a.place or ""
+    like = f"%{place}%"
+    clause = " WHERE place LIKE ?" if place else ""
+    params = (like,) if place else ()
+    out({"ok": True, "place": a.place,
+         "properties": rows(con, "SELECT * FROM properties" + clause + " ORDER BY place,name", params),
+         "households": rows(con, "SELECT * FROM households" + clause + " ORDER BY place,surname", params),
+         "businesses": rows(con, "SELECT * FROM businesses" + clause + " ORDER BY place,name", params),
+         "politics": rows(con, "SELECT * FROM political_bodies" + clause + " ORDER BY place,name", params),
+         "groups": rows(con, "SELECT * FROM social_groups" + clause + " ORDER BY place,name", params),
+         "people": rows(con, "SELECT nd.*,n.name,n.loc,n.disposition FROM npc_development nd "
+                              "JOIN npcs n ON n.id=nd.npc " +
+                              ("WHERE n.loc LIKE ? " if place else "") + "ORDER BY n.loc,n.name", params),
+         "recent_world_motion": rows(con, "SELECT * FROM world_pulses" + clause +
+                                     " ORDER BY day DESC,id DESC LIMIT 40", params),
+         "note": "These actors have property, pressure, agendas and development independent of the player."})
+
+
+def cmd_property(con, a):
+    """Inspect ownership or transfer a real claim with an explicit basis."""
+    if not a.id:
+        out({"ok": True, "properties": rows(con, "SELECT * FROM properties ORDER BY place,name")})
+    prop = one(con, "SELECT * FROM properties WHERE id=?", (a.id,))
+    if not prop:
+        fail(f"unknown property '{a.id}'", "call `wa api property` to list claims")
+    if not a.transfer:
+        out({"ok": True, "property": prop, "committed": False})
+    if not a.why:
+        fail("a property transfer requires --why", "state sale, inheritance, seizure, gift, or judgement")
+    owner_type = a.owner_type or "person"
+    owner_queries = {
+        "person": "SELECT 1 FROM npcs WHERE id=?",
+        "household": "SELECT 1 FROM households WHERE id=?",
+        "group": "SELECT 1 FROM social_groups WHERE id=? UNION SELECT 1 FROM political_bodies WHERE id=?",
+        "faction": "SELECT 1 FROM factions WHERE id=?",
+    }
+    params = (a.transfer, a.transfer) if owner_type == "group" else (a.transfer,)
+    if not con.execute(owner_queries[owner_type], params).fetchone():
+        fail(f"unknown {owner_type} owner '{a.transfer}'",
+             "inspect `society` and transfer only to a persisted person, household, group, or faction")
+    preview = {"from": {"type": prop["owner_type"], "id": prop["owner_id"]},
+               "to": {"type": owner_type, "id": a.transfer}, "basis": a.why}
+    if a.commit:
+        day = int(save_get(con, "day", 1))
+        con.execute("UPDATE properties SET owner_type=?,owner_id=?,claim_basis=? WHERE id=?",
+                    (owner_type, a.transfer, a.why, a.id))
+        con.execute("INSERT INTO world_pulses(day,place,domain,actor,action,consequence) "
+                    "VALUES(?,?,?,?,?,?)",
+                    (day, prop["place"], "ownership", a.transfer, "takes legal possession",
+                     f"{prop['name']}: {prop['owner_id']} -> {a.transfer}; basis: {a.why}"))
+        con.commit()
+    out({"ok": True, "property": prop, "transfer": preview, "committed": bool(a.commit)})
 
 
 # ----------------------------------------------------------------- groups and flight
@@ -855,6 +1085,13 @@ def cmd_city(con, a):
                              if city and city["faction"] else None),
          "regional_cultures": (rows(con, "SELECT * FROM cultures WHERE region LIKE ?",
                                      (f"%{st['region']}%",)) if st else []),
+         "society": {
+             "properties": rows(con, "SELECT * FROM properties WHERE place LIKE ?", (f"%{name}%",)),
+             "households": rows(con, "SELECT * FROM households WHERE place LIKE ?", (f"%{name}%",)),
+             "businesses": rows(con, "SELECT * FROM businesses WHERE place LIKE ?", (f"%{name}%",)),
+             "politics": rows(con, "SELECT * FROM political_bodies WHERE place LIKE ?", (f"%{name}%",)),
+             "groups": rows(con, "SELECT * FROM social_groups WHERE place LIKE ?", (f"%{name}%",)),
+         },
          "type_context": rows(con, "SELECT class,COUNT(*) count,GROUP_CONCAT(DISTINCT family) families "
                                       "FROM cities WHERE class=? GROUP BY class", (cls,)) if cls else []})
 
@@ -2065,6 +2302,7 @@ COMMANDS = {
     "vitals": cmd_vitals, "sleep": cmd_sleep, "elapse": cmd_elapse,
     "group": cmd_group, "flight": cmd_flight, "rig": cmd_rig, "party": cmd_party,
     "city": cmd_city, "map": cmd_map, "cover": cmd_cover, "travel": cmd_travel,
+    "society": cmd_society, "property": cmd_property,
     "discover": cmd_discover,
     "origins": cmd_origins, "create": cmd_create, "roster": cmd_roster,
     "person": cmd_person, "ripple": cmd_ripple,
@@ -2113,6 +2351,14 @@ def main(argv=None):
     t.add_argument("--support", default="", help="comma-separated related skills bearing on the action")
     t.add_argument("--context", default="", help="comma-separated active context keys")
     t.add_argument("--attribute", help="attribute proposed when an unknown skill needs forging")
+    t.add_argument("--learn", action="store_true",
+                   help="with --commit, atomically adopt an unknown skill and use it this turn")
+    t.add_argument("--limit", choices=("none", "ability", "knowledge", "physics"), default="none",
+                   help="hard ceiling governing the result; the action is still attempted")
+    t.add_argument("--risk", choices=("routine", "dangerous", "severe", "lethal"),
+                   default="dangerous", help="stakes used to scale consequences on failure")
+    t.add_argument("--consequence", choices=("time", "position", "equipment", "social", "bodily"),
+                   default="position", help="what the world puts at risk if the action fails")
     t.add_argument("--advance-days", type=int, default=0); t.add_argument("--bleed", action="store_true")
     t.add_argument("--commit", action="store_true")
     pg = sub.add_parser("progression"); pg.add_argument("--limit", type=int, default=20)
@@ -2185,6 +2431,10 @@ def main(argv=None):
     pa.add_argument("--loyalty", type=int); pa.add_argument("--skills"); pa.add_argument("--wants")
     ci = sub.add_parser("city"); ci.add_argument("city", nargs="?")
     mp = sub.add_parser("map"); mp.add_argument("--place")
+    so = sub.add_parser("society"); so.add_argument("--place")
+    po = sub.add_parser("property"); po.add_argument("--id"); po.add_argument("--transfer")
+    po.add_argument("--owner-type", choices=("person", "household", "group", "faction"))
+    po.add_argument("--why"); po.add_argument("--commit", action="store_true")
     cv = sub.add_parser("cover"); cv.add_argument("--take"); cv.add_argument("--leave", action="store_true")
     cv.add_argument("--hit", type=int); cv.add_argument("--note")
     tv = sub.add_parser("travel"); tv.add_argument("--region"); tv.add_argument("--chart", action="store_true")

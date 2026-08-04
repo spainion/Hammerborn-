@@ -196,6 +196,7 @@ shout_order 0.5s, snap_shot 1.0s, draw_weapon 1.0s, assess 1.0s, melee_swing 1.5
 - **The Cinderkin** — hunting, ashflats. ~40 strong. Do not yet know the player's face.
 - **The scattergun captain** — alive, cloudsea. Beat the player's attempted takeover. Has their measure.
 - **Factor Harrow** — alive, gutterlight. Guild fence who asks no questions and remembers every debt.
+- **Mara Quill** — alive, Siltmarket. Cookshop owner, parent, creditor to hungry people, and unwilling political organiser.
 
 ## Open threads
 
