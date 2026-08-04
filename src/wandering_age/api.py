@@ -419,7 +419,7 @@ def cmd_treat(con, a):
 
 
 def cmd_clock(con, a):
-    seq, total = [], 0.0
+    seq, total, unpriced = [], 0.0, []
     for name in a.actions:
         r = one(con, "SELECT * FROM action_costs WHERE action LIKE ?", (f"%{name}%",))
         if r:
@@ -427,10 +427,19 @@ def cmd_clock(con, a):
             total += r["seconds"]
         else:
             seq.append({"action": name, "seconds": None, "note": "unknown; GM must price it"})
-    out({"ok": True, "sequence": seq, "total_seconds": round(total, 1),
-         "opponent_closes_metres": round(total * 1.4, 1),
-         "opponent_snap_shots": int(total // 1.0),
-         "opponent_aimed_shots": int(total // 2.5)})
+            unpriced.append(name)
+    payload = {"ok": True, "sequence": seq, "total_seconds": round(total, 1),
+               "opponent_closes_metres": round(total * 1.4, 1),
+               "opponent_snap_shots": int(total // 1.0),
+               "opponent_aimed_shots": int(total // 2.5)}
+    if unpriced:
+        # the totals below are a floor, not an answer; say so rather than let them read as one
+        payload["unpriced_actions"] = unpriced
+        payload["totals_are_incomplete"] = (
+            f"{len(unpriced)} action(s) have no cost in action_costs, so every total here is a "
+            "lower bound. Price them with `wa api forge define --table action_costs` before "
+            "narrating how far the opponent got.")
+    out(payload)
 
 
 RISK_SEVERITY = {"routine": 0, "dangerous": 1, "severe": 2, "lethal": 3}
@@ -1302,7 +1311,8 @@ def cmd_discover(con, a):
                  one(con, "SELECT id FROM regions WHERE id LIKE ?", (f"%{a.place}%",))
         if not exists:
             fail(f"no such place '{a.place}'", "check: wa api lookup " + str(a.place))
-        name = exists[0]
+        # one() hands back a dict; cities answer under 'name' and regions under 'id'
+        name = exists.get("name") or exists["id"]
         con.execute("INSERT OR REPLACE INTO discoveries VALUES(?,?,?,?)",
                     (name, int(save_get(con, "day", 1)), a.how or "reached it", a.note or ""))
         con.commit()
@@ -1619,7 +1629,10 @@ def cmd_brief(con, a):
     Priority order is deliberate: contradiction risk first, because a scene that
     contradicts established fact is worse than a scene that is thin.
     """
-    budget = a.budget or 1800
+    # `or` would swallow an explicit --budget 0 and hand back the 1800-token default
+    budget = 1800 if a.budget is None else a.budget
+    if budget <= 0:
+        fail("a brief needs a positive token budget", "--budget 1800")
     brief = {"ok": True, "scene": {"place": a.place, "with": a.npc, "about": a.about}}
     candidates = []
 
@@ -2291,6 +2304,35 @@ def cmd_anatomy(con, a):
          "aim_tables": [r["aim"] for r in con.execute("SELECT DISTINCT aim FROM hit_distribution")]})
 
 
+# Commands the character themself performs: dice come off their sheet, or their
+# body moves through time and place. A corpse does none of it. `act` and `wound`
+# are gated only when committing, because their previews are legitimate lookups
+# for an NPC. Everything else — state, roster, origins, create, treat, elapse,
+# and every world or lore query — stays reachable, so the death can be narrated,
+# a crewmate can still try, and a successor can be rolled.
+REQUIRES_A_LIVING_CHARACTER = {
+    "roll", "skill", "attack", "resolve", "shoot", "turn",
+    "sleep", "travel", "discover", "cover",
+}
+REQUIRES_A_LIVING_CHARACTER_TO_COMMIT = {"act", "wound"}
+
+
+def refuse_if_dead(con, a):
+    """Permadeath is real. The engine refuses rather than quietly resolving a corpse's action."""
+    cmd = a.cmd
+    if cmd in REQUIRES_A_LIVING_CHARACTER_TO_COMMIT and not getattr(a, "commit", False):
+        return
+    if cmd not in REQUIRES_A_LIVING_CHARACTER and cmd not in REQUIRES_A_LIVING_CHARACTER_TO_COMMIT:
+        return
+    if int(save_get(con, "hp", 1) or 0) > 0:
+        return
+    who = save_get(con, "character", "the character")
+    fail(f"{who} is at zero hit points and cannot act",
+         "permadeath applies: `wa api state` to confirm, `wa api roster` for who has played, "
+         "then `wa api origins` and `wa api create --origin <id> --successor --commit "
+         "--fate ... --epitaph ...` to continue the campaign")
+
+
 COMMANDS = {
     "state": cmd_state, "roll": cmd_roll, "skill": cmd_skill, "attack": cmd_attack,
     "act": cmd_act, "wound": cmd_wound, "treat": cmd_treat, "clock": cmd_clock, "turn": cmd_turn,
@@ -2449,6 +2491,7 @@ def main(argv=None):
     except SystemExit as ex:
         fail(str(ex), "run: python3 db/build.py --from-dump")
     try:
+        refuse_if_dead(con, a)
         COMMANDS[a.cmd](con, a)
     except SystemExit:
         raise

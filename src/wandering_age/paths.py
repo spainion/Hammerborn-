@@ -35,8 +35,22 @@ def _resolve_db() -> str:
     return os.path.join(DB_DIR, "wandering_age.db")
 
 
+DEFAULT_DB = os.path.join(DB_DIR, "wandering_age.db")
 DB_PATH = _resolve_db()
 SQL_DUMP = os.path.join(DB_DIR, "wandering_age.sql")
+
+
+def dump_path_for(db_path: str) -> str:
+    """Where saving `db_path` writes its dump.
+
+    The canonical dump belongs to the canonical database. A session played on an
+    isolated `--db` or WANDERING_AGE_DB must never overwrite the repository's
+    source of truth, so it saves beside its own database instead.
+    """
+    if os.path.abspath(db_path) == os.path.abspath(DEFAULT_DB):
+        return SQL_DUMP
+    return os.path.splitext(db_path)[0] + ".sql"
+
 
 OMEGA = "\u03a9"
 
@@ -61,7 +75,7 @@ def connect(readonly: bool = False) -> sqlite3.Connection:
 
 def dump(path: str = None) -> str:
     """Write the canonical SQL dump. This file is the source of truth in version control."""
-    path = path or SQL_DUMP
+    path = path or dump_path_for(DB_PATH)
     con = connect()
     with open(path, "w", encoding="utf-8") as fh:
         fh.write("-- The Wandering Age - canonical database dump\n")

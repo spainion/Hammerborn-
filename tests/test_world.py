@@ -1323,6 +1323,188 @@ def test_living_society_covers_ownership_families_politics_and_new_city_types():
     con.close()
 
 
+def test_saving_an_isolated_session_never_overwrites_the_canonical_dump():
+    """`wa save` on a --db session must write beside that database, not over the repo's truth."""
+    canonical_sql = os.path.join(ROOT, "db", "wandering_age.sql")
+    with open(canonical_sql, "rb") as dump_file:
+        before = dump_file.read()
+    with tempfile.TemporaryDirectory() as tmp:
+        isolated = os.path.join(tmp, "isolated.db")
+        shutil.copy(os.path.join(ROOT, "db", "wandering_age.db"), isolated)
+        for invocation, env in (
+                ([sys.executable, os.path.join(ROOT, "wa"), "save"],
+                 dict(os.environ, WANDERING_AGE_DB=isolated)),
+                ([sys.executable, os.path.join(ROOT, "wa"), "--db", isolated, "save"],
+                 {k: v for k, v in os.environ.items() if k != "WANDERING_AGE_DB"})):
+            proc = subprocess.run(invocation, cwd=ROOT, env=env,
+                                  capture_output=True, text=True)
+            assert proc.returncode == 0, proc.stderr
+            assert os.path.join(tmp, "isolated.sql") in proc.stdout, proc.stdout
+        with open(canonical_sql, "rb") as dump_file:
+            assert dump_file.read() == before, "an isolated save clobbered the canonical dump"
+        assert os.path.getsize(os.path.join(tmp, "isolated.sql")) > 0
+
+    from wandering_age.paths import DEFAULT_DB, SQL_DUMP, dump_path_for
+    assert dump_path_for(DEFAULT_DB) == SQL_DUMP
+    assert dump_path_for("/somewhere/else/play.db") == "/somewhere/else/play.sql"
+
+
+def test_forge_reports_a_blocked_revert_as_json_not_a_traceback():
+    """The forge speaks the same JSON contract as the rest of the API, failures included."""
+    with tempfile.TemporaryDirectory() as tmp:
+        db = os.path.join(tmp, "forge.db")
+        shutil.copy(os.path.join(ROOT, "db", "wandering_age.db"), db)
+        env = dict(os.environ, WANDERING_AGE_DB=db)
+
+        def call(*args):
+            proc = subprocess.run([sys.executable, os.path.join(ROOT, "wa"), "api", "forge", *args],
+                                  cwd=ROOT, env=env, capture_output=True, text=True)
+            assert "Traceback" not in proc.stderr, proc.stderr[-400:]
+            return json.loads(proc.stdout), proc.returncode
+
+        # a plain define/revert round trip still undoes cleanly
+        made, code = call("define", "--table", "modifier_cues", "--why", "regression",
+                          "--data", '{"modifier":"footing_treacherous",'
+                                    '"phrase":"slick with condenser runoff"}')
+        assert code == 0 and made["ok"]
+        undone, code = call("revert")
+        assert code == 0 and undone["ok"]
+        con = __import__("sqlite3").connect(db)
+        assert not con.execute("SELECT 1 FROM modifier_cues WHERE phrase=?",
+                               ("slick with condenser runoff",)).fetchone()
+        con.close()
+
+        # a skill learned mid-session is referenced by its progression rows; undoing it
+        # would break integrity, and that must arrive as a structured refusal
+        learned = subprocess.run(
+            [sys.executable, os.path.join(ROOT, "wa"), "api", "turn", "--action",
+             "I decode tread knocks through the hull", "--skill", "hull_sign",
+             "--learn", "--commit"], cwd=ROOT, env=env, capture_output=True, text=True)
+        assert learned.returncode == 0
+        blocked, code = call("revert")
+        assert code == 1 and blocked["ok"] is False
+        assert "integrity" in blocked["error"] and blocked["hint"]
+
+        empty = __import__("sqlite3").connect(db)
+        empty.execute("DELETE FROM forge_log")
+        empty.commit()
+        empty.close()
+        nothing, code = call("revert")
+        assert code == 1 and nothing["error"] == "nothing to undo"
+
+
+def test_console_answers_a_missing_argument_with_usage_not_a_traceback():
+    """The play console is a human interface; it must not answer a typo with a stack trace."""
+    with tempfile.TemporaryDirectory() as tmp:
+        db = os.path.join(tmp, "console.db")
+        shutil.copy(os.path.join(ROOT, "db", "wandering_age.db"), db)
+        env = dict(os.environ, WANDERING_AGE_DB=db)
+        for command in ("roll", "check", "encounter", "hurt", "heal", "sanity", "morality",
+                        "omega", "item", "drop", "threat", "rep", "skill", "attack",
+                        "condition", "enemy", "travel", "region", "market", "xp",
+                        "train", "repair"):
+            proc = subprocess.run([sys.executable, os.path.join(ROOT, "wa"), command],
+                                  cwd=ROOT, env=env, capture_output=True, text=True)
+            assert "Traceback" not in proc.stderr, f"wa {command} raised instead of explaining"
+            assert proc.stdout.startswith(f"usage: wa {command} "), proc.stdout[:80]
+            assert proc.returncode == 1
+        # and the commands themselves still work when given what they ask for
+        worked = subprocess.run([sys.executable, os.path.join(ROOT, "wa"), "hurt", "2"],
+                                cwd=ROOT, env=env, capture_output=True, text=True)
+        assert worked.returncode == 0 and "HP" in worked.stdout
+
+
+def test_discovering_a_named_place_records_it():
+    """`discover --place X` is documented verbatim; it must record, not raise KeyError."""
+    with tempfile.TemporaryDirectory() as tmp:
+        db = os.path.join(tmp, "discover.db")
+        shutil.copy(os.path.join(ROOT, "db", "wandering_age.db"), db)
+        env = dict(os.environ, WANDERING_AGE_DB=db)
+
+        def call(*args):
+            proc = subprocess.run([sys.executable, os.path.join(ROOT, "wa"), "api", *args],
+                                  cwd=ROOT, env=env, capture_output=True, text=True)
+            return json.loads(proc.stdout), proc.returncode
+
+        found, code = call("discover", "--place", "Gutterlight", "--how", "followed the tread-line")
+        assert code == 0 and found["ok"], found
+        assert any(entry["place"] == "Gutterlight" and entry["how"] == "followed the tread-line"
+                   for entry in found["found"])
+        # regions answer under a different column than cities; both must resolve
+        region, code = call("discover", "--place", "ashflats")
+        assert code == 0 and "ashflats" in {entry["place"] for entry in region["found"]}
+        missing, code = call("discover", "--place", "nowhere_at_all")
+        assert code == 1 and missing["error"] == "no such place 'nowhere_at_all'"
+
+
+def test_a_brief_honours_an_explicit_zero_budget_instead_of_defaulting():
+    zero, code = _api("brief", "--npc", "vell", "--budget", "0")
+    assert code == 1 and zero["ok"] is False and "positive token budget" in zero["error"]
+    negative, code = _api("brief", "--npc", "vell", "--budget", "-50")
+    assert code == 1 and negative["ok"] is False
+    default, code = _api("brief", "--npc", "vell")
+    assert code == 0 and default["budget"]["limit_tokens"] == 1800
+
+
+def test_clock_says_when_its_totals_are_incomplete():
+    priced, code = _api("clock", "draw_weapon", "aimed_shot")
+    assert code == 0 and priced["total_seconds"] > 0 and "unpriced_actions" not in priced
+    partial, code = _api("clock", "draw_weapon", "not_a_real_action")
+    assert code == 0 and partial["unpriced_actions"] == ["not_a_real_action"]
+    assert "lower bound" in partial["totals_are_incomplete"]
+
+
+def test_a_dead_character_cannot_go_on_playing():
+    """Permadeath is real: the engine refuses a corpse's action instead of resolving it."""
+    with tempfile.TemporaryDirectory() as tmp:
+        db = os.path.join(tmp, "death.db")
+        shutil.copy(os.path.join(ROOT, "db", "wandering_age.db"), db)
+        con = __import__("sqlite3").connect(db)
+        con.execute("UPDATE save SET value='0' WHERE key='hp'")
+        con.commit()
+        con.close()
+        env = dict(os.environ, WANDERING_AGE_DB=db)
+
+        def call(*args):
+            proc = subprocess.run([sys.executable, os.path.join(ROOT, "wa"), "api", *args],
+                                  cwd=ROOT, env=env, capture_output=True, text=True)
+            return json.loads(proc.stdout), proc.returncode
+
+        state, code = call("state")
+        assert code == 0 and state["dead"] is True
+
+        # nothing the character does resolves, and every refusal says how to continue
+        for action in (("roll", "--attr", "perception", "--dc", "10"),
+                       ("skill", "--skill", "gunplay", "--dc", "11"),
+                       ("shoot", "--weapon", "slug_revolver", "--distance", "8"),
+                       ("turn", "--action", "I stand up", "--skill", "gunplay", "--dc", "11"),
+                       ("sleep", "--hours", "8", "--commit"),
+                       ("travel", "--region", "ashflats", "--commit"),
+                       ("act", "--act", "kill_stranger", "--victim", "a scavenger", "--commit"),
+                       ("wound", "--location", "thigh", "--mechanism", "gunshot", "--commit")):
+            result, code = call(*action)
+            assert code == 1 and result["ok"] is False, f"{action[0]} resolved for a corpse"
+            assert "zero hit points" in result["error"] and "--successor" in result["hint"]
+
+        # but the death can still be narrated, and a successor rolled
+        for query in (("roster",), ("origins",), ("vitals",),
+                      ("act", "--act", "kill_stranger", "--victim", "a scavenger"),
+                      ("wound", "--location", "thigh", "--mechanism", "gunshot")):
+            result, code = call(*query)
+            assert code == 0 and result["ok"], f"{query[0]} refused when it should not be"
+
+        # treating a corpse is a crewmate's call, not the engine's, so the gate never blocks it
+        treated, _ = call("treat")
+        assert "zero hit points" not in str(treated.get("error", ""))
+
+        made, code = call("create", "--origin", "clan_walker", "--name", "Fen of the Ash Road",
+                          "--successor", "--commit", "--fate", "bled out on the flats",
+                          "--epitaph", "Shot a boy who had spared them.")
+        assert code == 0 and made["ok"]
+        resumed, code = call("roll", "--attr", "perception", "--dc", "10")
+        assert code == 0 and resumed["ok"], "the successor inherits a playable world"
+
+
 def test_society_evolves_during_real_elapsed_time_and_npcs_develop():
     with tempfile.TemporaryDirectory() as tmp:
         db = os.path.join(tmp, "society.db")

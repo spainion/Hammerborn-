@@ -62,6 +62,12 @@ first killing is their first.
 The dead character enters the world as an NPC with their epitaph. Later characters can find
 their body, their debts, or their reputation.
 
+The engine holds you to this. At zero hit points every command the character performs —
+`roll`, `skill`, `attack`, `resolve`, `shoot`, `turn`, `sleep`, `travel`, `discover`,
+`cover`, and any committed `act` or `wound` — refuses with `ok: false` rather than quietly
+resolving. Narration, `state`, `roster`, `treat`, `elapse` and every world query stay open,
+so you can write the death, let a crewmate try, and roll the successor.
+
 ## Populating a place
 
 ```bash
@@ -549,6 +555,11 @@ wa save                        # writes db/wandering_age.sql, the version-contro
 
 If you do not run `wa save`, the session did not happen as far as the next context is
 concerned.
+
+A save writes beside the database it saved. On the repository default that is
+`db/wandering_age.sql`; on an isolated session (`wa --db /tmp/play.db save`, or
+`WANDERING_AGE_DB=...`) it is `/tmp/play.sql`. Playing in isolation never overwrites the
+canonical dump.
 
 ---
 

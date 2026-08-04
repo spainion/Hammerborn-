@@ -523,7 +523,15 @@ def cmd_revert(con, a):
     r = con.execute("SELECT * FROM forge_log WHERE undo_sql IS NOT NULL ORDER BY id DESC LIMIT 1").fetchone()
     if not r:
         fail("nothing to undo")
-    con.execute(r["undo_sql"])
+    try:
+        con.execute(r["undo_sql"])
+    except sqlite3.IntegrityError as ex:
+        # something defined later leans on this row; say so rather than cascade it away silently
+        con.rollback()
+        fail(f"undoing {r['op']} on {r['table_name']} ({r['row_key']}) would break integrity: {ex}",
+             "later canon still references it. Undo the changes that depend on it first — "
+             "'wa api forge history' lists them newest first — or restore a whole snapshot "
+             "with 'wa api forge revert --to <snapshot>'")
     con.execute("DELETE FROM forge_log WHERE id=?", (r["id"],))
     con.commit()
     out({"ok": True, "undone": {"op": r["op"], "table": r["table_name"], "key": r["row_key"]}})
@@ -562,6 +570,13 @@ def main(argv=None):
     con = connect()
     try:
         COMMANDS[a.cmd](con, a)
+    except SystemExit:
+        raise
+    except Exception as ex:
+        # the forge speaks the same JSON contract as the rest of the API: never a traceback
+        con.rollback()
+        fail(f"{type(ex).__name__}: {ex}",
+             "nothing was written; inspect with 'wa api forge history' and verify with 'python3 wa audit'")
     finally:
         try:
             con.close()

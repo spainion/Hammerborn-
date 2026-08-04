@@ -315,10 +315,42 @@ def split(s, n):
     p = s.split("|")
     return p + [""] * (n - len(p))
 
+# Commands that index their arguments positionally: how many they need, and what they are.
+# Without this the console answers a missing argument with an IndexError traceback.
+USAGE = {
+    "roll": (1, "<attr> [dc]"),
+    "check": (1, "<dc>"),
+    "encounter": (1, "<region>"),
+    "hurt": (1, "<amount>"),
+    "heal": (1, "<amount>"),
+    "sanity": (1, "<delta> [reason]"),
+    "morality": (1, "<delta> [reason]"),
+    "omega": (1, "<delta>"),
+    "item": (2, "<item> <qty> [note]"),
+    "drop": (1, "<item>"),
+    "threat": (2, "<threat> <detail>"),
+    "rep": (2, "<faction> <delta>"),
+    "skill": (1, "<skill> [dc]"),
+    "attack": (1, "<zone> [skill]"),
+    "condition": (1, "<condition> [clear]"),
+    "enemy": (1, "<name>"),
+    "travel": (1, "<region>"),
+    "region": (1, "<region>"),
+    "market": (1, "<city>"),
+    "xp": (1, "<amount>"),
+    "train": (1, "<skill>"),
+    "repair": (1, "<system>"),
+}
+
 def main():
     a = sys.argv[1:]
     if not a: print(__doc__); return
     k = a[0]
+    if k in USAGE and len(a) - 1 < USAGE[k][0]:
+        needed, shape = USAGE[k]
+        print(f"usage: wa {k} {shape}")
+        print(f"  {k} needs {needed} argument{'s' if needed > 1 else ''}; got {len(a) - 1}.")
+        sys.exit(1)
     if   k == "status": cmd_status()
     elif k == "look": cmd_look(" ".join(a[1:]))
     elif k == "city":
