@@ -4,7 +4,12 @@ on: [push, pull_request]
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    # Defaults to a GitHub-hosted runner. If hosted runners are unavailable to this
+    # account, set the repository variable RUNNER_LABEL (Settings -> Secrets and
+    # variables -> Actions -> Variables) to `self-hosted` and register a runner; no
+    # workflow edit needed. Read the security note in README.md first: a self-hosted
+    # runner on a public repository will execute code from fork pull requests.
+    runs-on: ${{ vars.RUNNER_LABEL || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
