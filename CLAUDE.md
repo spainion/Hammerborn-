@@ -165,6 +165,12 @@ with bleed rates, threats, running clocks with days remaining, faction standing,
 current arc beat, active hallucinations, and where the character is. It is also the command
 that changes that last one — see *Where the character is*.
 
+If the character is losing hit points to anything — an untreated wound, an infection,
+thirst — `state` and `vitals` return `losing_hit_points`: what is draining them, how fast,
+how many hours until zero, and the exact command that stops each source. The shipped
+campaign opens with an untreated bleed and forty hours in hand. Read it before the first
+scene; a session that ignores it ends on day two.
+
 Do not ask the player to re-tell you what happened last time. It is in `docs/CAMPAIGN.md`
 and in the database.
 

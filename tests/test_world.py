@@ -1537,6 +1537,45 @@ def test_scene_cues_match_whole_words_only():
         "from_vehicle", "target_running", "cover_partial", "ash_haze", "light_dim"}
 
 
+def test_a_character_who_is_dying_is_told_so_before_it_happens():
+    """Bleeding, sepsis and thirst all cost hit points now. Silence about that is a trap."""
+    with tempfile.TemporaryDirectory() as tmp:
+        db = os.path.join(tmp, "drain.db")
+        shutil.copy(os.path.join(ROOT, "db", "wandering_age.db"), db)
+        env = dict(os.environ, WANDERING_AGE_DB=db)
+
+        def call(*args):
+            proc = subprocess.run([sys.executable, os.path.join(ROOT, "wa"), "api", *args],
+                                  cwd=ROOT, env=env, capture_output=True, text=True)
+            return json.loads(proc.stdout)
+
+        # the shipped campaign opens with an untreated bleed; a GM must not have to
+        # discover that by losing the character on the first elapse
+        opening = call("state")
+        assert opening["dead"] is False
+        warning = opening.get("losing_hit_points")
+        assert warning, "an opening state that kills in under two days said nothing"
+        assert warning["hours_until_zero"] > 0
+        assert warning["hours_until_zero"] <= 24 * 3, warning
+        # every source names the command that stops it
+        for source in warning["sources"]:
+            assert source["stop_it_with"].startswith("wa api "), source
+        assert any("treat" in s["stop_it_with"] for s in warning["sources"]), warning
+
+        # vitals says the same thing
+        assert call("vitals")["losing_hit_points"]["hp_per_hour"] > 0
+
+        # and doing what it says clears it
+        for _ in range(8):
+            call("treat", "--condition", "bleeding", "--commit")
+            if not call("state").get("losing_hit_points"):
+                break
+        assert not call("state").get("losing_hit_points"), "binding the wound left the warning up"
+
+        # a character with nothing wrong is not warned
+        assert "losing_hit_points" not in call("state")
+
+
 def test_the_first_time_counts_for_every_act_that_costs_something():
     """"Nothing prepares anyone for the first one" was keyed to violence alone."""
     with tempfile.TemporaryDirectory() as tmp:

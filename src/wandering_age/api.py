@@ -299,6 +299,11 @@ def cmd_state(con, a):
         }
     if moved:
         payload["moved"] = moved
+    drain = _hp_drain(con)
+    if drain and not payload["dead"]:
+        # the opening state of a campaign can already be fatal; say so at the top of the
+        # session rather than letting the game master discover it on the first elapse
+        payload["losing_hit_points"] = drain
     out(payload)
 
 
@@ -1245,6 +1250,9 @@ def cmd_vitals(con, a):
         payload["incapacitated_note"] = (
             "This is past a modifier. Narrate unconsciousness, not a hard roll: "
             + "; ".join(f"{p['source']} - {p['effect']}" for p in incapacitating))
+    drain = _hp_drain(con)
+    if drain:
+        payload["losing_hit_points"] = drain
     out(payload)
 
 
@@ -1424,6 +1432,45 @@ def _condition_hp_rate(condition):
     return {"amount": int(match.group(1)), "unit": unit,
             "hours": {"scene": SCENE_HOURS, "hour": 1, "day": 24}[unit],
             "cumulative": bool(match.group(2)), "effect": text}
+
+
+def _hp_drain(con):
+    """Everything currently taking hit points, and how long the character has at that rate.
+
+    Bleeding, sepsis and thirst all cost hit points now, and nothing said so until the
+    character was already dead: the shipped campaign opens at 10 of 26 with an untreated
+    bleed, so a game master following the documented `elapse --hours 24` lost them on the
+    first day with no warning. The rates come from the same tables `elapse` bills from, so
+    this reports the future rather than inventing one.
+    """
+    sources = []
+    bleed = con.execute("SELECT COALESCE(SUM(w.blood_rate),0) FROM active_wounds aw "
+                        "JOIN wounds w ON w.id=aw.wound WHERE aw.treated=0").fetchone()[0]
+    if bleed:
+        sources.append({"source": "untreated wounds", "hp": bleed, "per_hours": 4,
+                        "stop_it_with": "wa api treat --commit"})
+    for row in con.execute("SELECT c.id,c.name,c.effect FROM active_conditions ac "
+                           "JOIN conditions c ON c.id=ac.condition"):
+        rate = _condition_hp_rate(dict(row))
+        if rate:
+            sources.append({"source": row["name"], "hp": rate["amount"],
+                            "per_hours": rate["hours"], "cumulative": rate["cumulative"],
+                            "stop_it_with": f"wa api treat --condition {row['id']} --commit"})
+    for need in ("thirst", "hunger"):
+        level = _level(con, "need_levels", float(save_get(con, f"{need}_hours", 0) or 0),
+                       "need=?", (need,))
+        rate = _need_hp_rate(con, need, level)
+        if rate:
+            sources.append({"source": f"{need}: {level['name']}", "hp": rate[0],
+                            "per_hours": rate[1],
+                            "stop_it_with": f"wa api consume --{'water' if need == 'thirst' else 'food'} --commit"})
+    per_hour = sum(s["hp"] / s["per_hours"] for s in sources)
+    if not per_hour:
+        return None
+    hp = int(save_get(con, "hp", 0) or 0)
+    return {"sources": sources, "hp_per_hour": round(per_hour, 2),
+            "hit_points_now": hp, "hours_until_zero": round(hp / per_hour, 1),
+            "note": "at the current rate and with nothing done about it"}
 
 
 def cmd_elapse(con, a):
