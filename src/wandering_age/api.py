@@ -522,6 +522,17 @@ def cmd_turn(con, a):
     """Resolve, narrate and optionally persist one player action end to end."""
     if a.advance_days < 0:
         fail("time only runs forwards", "--advance-days must be zero or greater")
+    if not a.skill:
+        # `--skill` is what makes a turn resolve. Without it nothing is rolled, so a --dc
+        # or --attribute here means the GM asked for a test that would never have happened.
+        if a.dc is not None:
+            fail("a --dc was given but no --skill, so nothing would be rolled",
+                 "name the skill being tested: --skill <id>, or use `wa api roll --attr <attr> "
+                 "--dc <n>` for a bare attribute check")
+        if a.attribute:
+            fail("--attribute only chooses which attribute a newly learned skill hangs off",
+                 "for a bare attribute check use `wa api roll --attr " + str(a.attribute) +
+                 "`; to learn a skill use --skill <name> --learn --commit")
     result = {"ok": True, "action": a.action, "committed": bool(a.commit),
               "resolution": None, "world": {}}
     progression = None
@@ -532,6 +543,12 @@ def cmd_turn(con, a):
                  "LEFT JOIN skill_ranks k ON k.skill=s.id WHERE s.id LIKE ?",
                  (f"%{a.skill}%",))
         if not sk:
+            # an attribute is not a skill; proposing to invent one would bind a duplicate
+            # concept to the wrong attribute and pollute the skills table permanently
+            if one(con, "SELECT attr FROM attributes WHERE attr=?", (a.skill,)):
+                fail(f"'{a.skill}' is an attribute, not a skill",
+                     f"for a bare attribute check use `wa api roll --attr {a.skill} --dc <n>`; "
+                     "for a trained capability name the skill, e.g. --skill navigation")
             similar = rows(con, "SELECT id,attr,description FROM skills WHERE id LIKE ? LIMIT 5",
                            (f"%{a.skill}%",))
             attr = _governing_attribute(con, a.attribute, f"{a.skill} {a.action}")
@@ -690,17 +707,47 @@ def _level(con, table, value, where="1=1", params=()):
                (int(value),) + tuple(params))
 
 
+def _worst_penalty_on_track(con, table, where="1=1", params=()):
+    """The heaviest numeric penalty any band on this track states."""
+    worst = 0
+    for row in con.execute(f"SELECT effect FROM {table} WHERE {where}", tuple(params)):
+        match = re.search(r"-(\d+)", row["effect"] or "")
+        if match:
+            worst = min(worst, -int(match.group(1)))
+    return worst
+
+
 def _survival_penalties(con):
-    levels = (
-        _level(con, "fatigue_levels", float(save_get(con, "hours_awake", 0) or 0)),
-        _level(con, "need_levels", float(save_get(con, "thirst_hours", 0) or 0), "need='thirst'"),
-        _level(con, "need_levels", float(save_get(con, "hunger_hours", 0) or 0), "need='hunger'"),
+    """Fatigue, thirst and hunger. The worst applies; they do not stack with each other.
+
+    The final band of each track describes collapse rather than a modifier — "Unconscious
+    where you stand", "Unconscious, then dead" — and states no number. Read literally that
+    made the two deadliest states weigh nothing, so a dying character rolled better than a
+    merely exhausted one. A terminal band inherits the heaviest penalty its own track
+    defines, which keeps the curve monotonic without inventing a value.
+    """
+    tracks = (
+        (_level(con, "fatigue_levels", float(save_get(con, "hours_awake", 0) or 0)),
+         "fatigue_levels", "1=1", ()),
+        (_level(con, "need_levels", float(save_get(con, "thirst_hours", 0) or 0), "need='thirst'"),
+         "need_levels", "need='thirst'", ()),
+        (_level(con, "need_levels", float(save_get(con, "hunger_hours", 0) or 0), "need='hunger'"),
+         "need_levels", "need='hunger'", ()),
     )
     penalties = []
-    for level in levels:
-        match = re.search(r"-(\d+)", (level or {}).get("effect", ""))
+    for level, table, where, params in tracks:
+        if not level:
+            continue
+        match = re.search(r"-(\d+)", level.get("effect", ""))
         if match:
             penalties.append({"source": level["name"], "value": -int(match.group(1))})
+            continue
+        # no number stated: incapacitation, or a band that genuinely costs nothing
+        if re.search(r"unconscious|dead|collapse", (level.get("effect") or ""), re.I):
+            penalties.append({"source": level["name"],
+                              "value": _worst_penalty_on_track(con, table, where, params),
+                              "incapacitating": True,
+                              "effect": level["effect"]})
     return penalties, min((penalty["value"] for penalty in penalties), default=0)
 
 
@@ -713,13 +760,22 @@ def cmd_vitals(con, a):
     thi = _level(con, "need_levels", thirst, "need='thirst'")
     hun = _level(con, "need_levels", hunger, "need='hunger'")
     pen, worst = _survival_penalties(con)
-    out({"ok": True,
-         "fatigue": {"hours_awake": awake, **({k: fat[k] for k in ("name", "effect", "recovery")} if fat else {})},
-         "thirst": {"hours": thirst, **({k: thi[k] for k in ("name", "effect")} if thi else {})},
-         "hunger": {"hours": hunger, **({k: hun[k] for k in ("name", "effect")} if hun else {})},
-         "penalties": pen,
-         "worst_single_penalty": worst,
-         "note": "survival penalties do not stack; the worst applies"})
+    incapacitating = [p for p in pen if p.get("incapacitating")]
+    payload = {"ok": True,
+               "fatigue": {"hours_awake": awake, **({k: fat[k] for k in ("name", "effect", "recovery")} if fat else {})},
+               "thirst": {"hours": thirst, **({k: thi[k] for k in ("name", "effect")} if thi else {})},
+               "hunger": {"hours": hunger, **({k: hun[k] for k in ("name", "effect")} if hun else {})},
+               "penalties": pen,
+               "worst_single_penalty": worst,
+               "applied_to_rolls": worst,
+               "note": "survival penalties do not stack with each other; only the worst applies. "
+                       "It does stack with injury and tactical penalties."}
+    if incapacitating:
+        payload["incapacitated"] = incapacitating
+        payload["incapacitated_note"] = (
+            "This is past a modifier. Narrate unconsciousness, not a hard roll: "
+            + "; ".join(f"{p['source']} - {p['effect']}" for p in incapacitating))
+    out(payload)
 
 
 def cmd_sleep(con, a):
@@ -907,18 +963,44 @@ def cmd_society(con, a):
     like = f"%{place}%"
     clause = " WHERE place LIKE ?" if place else ""
     params = (like,) if place else ()
-    out({"ok": True, "place": a.place,
-         "properties": rows(con, "SELECT * FROM properties" + clause + " ORDER BY place,name", params),
-         "households": rows(con, "SELECT * FROM households" + clause + " ORDER BY place,surname", params),
-         "businesses": rows(con, "SELECT * FROM businesses" + clause + " ORDER BY place,name", params),
-         "politics": rows(con, "SELECT * FROM political_bodies" + clause + " ORDER BY place,name", params),
-         "groups": rows(con, "SELECT * FROM social_groups" + clause + " ORDER BY place,name", params),
-         "people": rows(con, "SELECT nd.*,n.name,n.loc,n.disposition FROM npc_development nd "
-                              "JOIN npcs n ON n.id=nd.npc " +
-                              ("WHERE n.loc LIKE ? " if place else "") + "ORDER BY n.loc,n.name", params),
-         "recent_world_motion": rows(con, "SELECT * FROM world_pulses" + clause +
-                                     " ORDER BY day DESC,id DESC LIMIT 40", params),
-         "note": "These actors have property, pressure, agendas and development independent of the player."})
+    # A campaign accumulates households, pulses and developing NPCs indefinitely. This is a
+    # per-scene call, so bound every section and say plainly what was left out rather than
+    # handing a GM a payload that outgrows the context window it has to fit in.
+    limit = 25 if a.limit is None else a.limit
+    if limit < 1:
+        fail("a society query needs a positive --limit", "--limit 25, or --limit 500 to see everything")
+
+    sections = {
+        "properties": ("SELECT * FROM properties" + clause + " ORDER BY place,name", params),
+        "households": ("SELECT * FROM households" + clause + " ORDER BY place,surname", params),
+        "businesses": ("SELECT * FROM businesses" + clause + " ORDER BY place,name", params),
+        "politics": ("SELECT * FROM political_bodies" + clause + " ORDER BY place,name", params),
+        "groups": ("SELECT * FROM social_groups" + clause + " ORDER BY place,name", params),
+        "people": ("SELECT nd.*,n.name,n.loc,n.disposition FROM npc_development nd "
+                   "JOIN npcs n ON n.id=nd.npc " +
+                   ("WHERE n.loc LIKE ? " if place else "") + "ORDER BY n.loc,n.name", params),
+        "recent_world_motion": ("SELECT * FROM world_pulses" + clause +
+                                " ORDER BY day DESC,id DESC", params),
+    }
+    payload = {"ok": True, "place": a.place}
+    counts, omitted = {}, {}
+    for name, (sql, sql_params) in sections.items():
+        found = rows(con, sql, sql_params)
+        counts[name] = len(found)
+        if len(found) > limit:
+            omitted[name] = len(found) - limit
+            found = found[:limit]
+        payload[name] = found
+    payload["counts"] = counts
+    payload["shown_per_section"] = limit
+    if omitted:
+        payload["omitted_for_size"] = omitted
+        payload["omitted_note"] = (
+            "Sections above are truncated to --limit. Narrow the scene with --place, or raise "
+            "--limit, before treating any list here as complete.")
+    payload["note"] = ("These actors have property, pressure, agendas and development "
+                       "independent of the player.")
+    out(payload)
 
 
 def cmd_property(con, a):
@@ -2002,12 +2084,37 @@ def _collect_mods(con, mod_csv, adhoc_list):
     return applied, total, unknown
 
 
+def _sanity_ranged_penalty(con, san):
+    """The ranged penalty the current sanity band carries, and what it must not undercut.
+
+    Bands run from Steady down to Lost. Only 'Insane' states a number ("-4 ranged");
+    'Psychotic' and 'Lost' are worse but describe seizure and horror instead. Read
+    literally that made a character deeper into madness shoot better than one merely
+    Insane. A band therefore inherits the harshest ranged penalty any gentler band
+    states, which keeps the curve monotonic without inventing a value.
+    """
+    here = band(con, "sanity", san)
+    rows_ = rows(con, "SELECT lo,name,effects FROM bands WHERE kind='sanity' ORDER BY lo")
+    current = next((r for r in rows_ if r["name"] == here["name"]), None)
+    if current is None:
+        return 0, here
+    worst = 0
+    for r in rows_:
+        if r["lo"] < current["lo"]:
+            continue  # more severe than where we are; it does not constrain us
+        match = re.search(r"-(\d+)\s*ranged", r["effects"] or "", re.I)
+        if match:
+            worst = min(worst, -int(match.group(1)))
+    return worst, here
+
+
 def _automatic_mods(con, skill_id):
     """Penalties the world imposes whether or not the game master remembers them."""
     auto = []
     san = int(save_get(con, "sanity", 50))
-    if band(con, "sanity", san)["name"] == "Insane" and skill_id == "gunplay":
-        auto.append({"source": "Insane band", "value": -4})
+    ranged_penalty, sanity_band = _sanity_ranged_penalty(con, san)
+    if ranged_penalty and skill_id == "gunplay":
+        auto.append({"source": f"{sanity_band['name']} band", "value": ranged_penalty})
     for c in con.execute("SELECT c.name,c.effect FROM active_conditions ac "
                          "JOIN conditions c ON c.id=ac.condition"):
         if "-2 to all" in c["effect"] or "-2 everything" in c["effect"]:
@@ -2477,6 +2584,9 @@ def main(argv=None):
     ci = sub.add_parser("city"); ci.add_argument("city", nargs="?")
     mp = sub.add_parser("map"); mp.add_argument("--place")
     so = sub.add_parser("society"); so.add_argument("--place")
+    so.add_argument("--limit", type=int,
+                    help="rows shown per section (default 25). Anything beyond it is reported "
+                         "under omitted_for_size rather than dropped silently.")
     po = sub.add_parser("property"); po.add_argument("--id"); po.add_argument("--transfer")
     po.add_argument("--owner-type", choices=("person", "household", "group", "faction"))
     po.add_argument("--why"); po.add_argument("--commit", action="store_true")

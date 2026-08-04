@@ -1323,6 +1323,96 @@ def test_living_society_covers_ownership_families_politics_and_new_city_types():
     con.close()
 
 
+def test_getting_worse_never_makes_a_character_mechanically_better():
+    """The final band of a track describes collapse, not a modifier. It must not weigh nothing."""
+    with tempfile.TemporaryDirectory() as tmp:
+        db = os.path.join(tmp, "decline.db")
+        shutil.copy(os.path.join(ROOT, "db", "wandering_age.db"), db)
+        env = dict(os.environ, WANDERING_AGE_DB=db)
+
+        def call(*args):
+            proc = subprocess.run([sys.executable, os.path.join(ROOT, "wa"), "api", *args],
+                                  cwd=ROOT, env=env, capture_output=True, text=True)
+            return json.loads(proc.stdout)
+
+        # survival: fatigue, thirst and hunger all worsen together
+        applied, incapacitated = [], False
+        for _ in range(14):
+            call("elapse", "--hours", "12", "--commit")
+            vitals = call("vitals")
+            if not vitals.get("ok"):
+                break
+            applied.append(vitals["worst_single_penalty"])
+            incapacitated = incapacitated or bool(vitals.get("incapacitated"))
+        assert len(applied) > 5, applied
+        for earlier, later in zip(applied, applied[1:]):
+            assert later <= earlier, f"survival got gentler as the character worsened: {applied}"
+        assert applied[-1] < 0, applied
+        assert incapacitated, "collapse and terminal thirst were never reported as incapacitating"
+
+        # sanity: Psychotic and Lost are worse than Insane and must not shoot better
+        con = __import__("sqlite3").connect(db)
+        penalties = []
+        for value in (95, 70, 55, 40, 20, 0):
+            con.execute("UPDATE save SET value=? WHERE key='sanity'", (str(value),))
+            con.commit()
+            resolved = call("resolve", "--skill", "gunplay", "--dc", "11")
+            penalties.append(sum(p["value"] for p in resolved["automatic_penalties"]
+                                 if "band" in p["source"]))
+        con.close()
+        for earlier, later in zip(penalties, penalties[1:]):
+            assert later <= earlier, f"a worse sanity band was gentler: {penalties}"
+        assert penalties[-1] < 0, penalties
+
+
+def test_a_turn_never_reports_success_without_resolving_what_was_asked():
+    """A GM reading ok:true must never narrate an outcome the engine did not determine."""
+    # a DC was requested but nothing would be rolled without a skill
+    d, code = _api("turn", "--action", "I scan the ridge line", "--dc", "11")
+    assert code == 1 and d["ok"] is False and "nothing would be rolled" in d["error"]
+
+    # --attribute alone only steers skill learning; it never resolves a turn
+    d, code = _api("turn", "--action", "I scan the ridge line",
+                   "--attribute", "perception", "--dc", "11")
+    assert code == 1 and d["ok"] is False
+
+    # an attribute is not a skill, and must not be proposed as a new one
+    d, code = _api("turn", "--action", "I scan the ridge line", "--skill", "perception", "--dc", "11")
+    assert code == 1 and "is an attribute, not a skill" in d["error"]
+    assert "adaptive_expansion" not in d, "the engine offered to invent a skill named after an attribute"
+    assert "roll --attr perception" in d["hint"]
+
+    # narration-only turns are still legitimate, and still say nothing was tested
+    d, code = _api("turn", "--action", "I sit against the rail and breathe")
+    assert code == 0 and d["ok"] and d["resolution"] is None
+
+    # and a real skill still resolves
+    d, code = _api("turn", "--action", "I cut the valve free", "--skill", "engineering", "--dc", "11")
+    assert code == 0 and d["resolution"] and d["resolution"]["outcome"]
+
+
+def test_society_stays_small_enough_to_use_from_a_chat():
+    """A campaign accumulates forever; a per-scene call must bound itself and say so."""
+    full, code = _api("society", "--limit", "500")
+    assert code == 0 and full["ok"]
+    default, code = _api("society")
+    assert code == 0 and default["shown_per_section"] == 25
+    for section, total in default["counts"].items():
+        assert len(default[section]) <= 25, f"{section} exceeded the limit"
+        if total > 25:
+            assert default["omitted_for_size"][section] == total - 25
+    assert len(json.dumps(default)) <= len(json.dumps(full))
+
+    tight, code = _api("society", "--limit", "2")
+    assert code == 0 and all(len(tight[s]) <= 2 for s in tight["counts"])
+    # truncation is reported, never silent
+    if any(total > 2 for total in tight["counts"].values()):
+        assert tight["omitted_for_size"] and "truncated" in tight["omitted_note"]
+
+    bad, code = _api("society", "--limit", "0")
+    assert code == 1 and bad["ok"] is False
+
+
 def test_console_writes_leave_the_world_auditable():
     """Every documented console write must keep the invariants the audit enforces."""
     with tempfile.TemporaryDirectory() as tmp:

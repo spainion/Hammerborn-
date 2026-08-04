@@ -431,6 +431,10 @@ Fatigue runs on hours awake: tired at 17, weary at 25, exhausted at 37 with hall
 checks regardless of sanity band, collapse past 73. Thirst kills in about three days and
 starts costing at thirteen hours. Survival penalties do not stack with each other — the
 worst applies — but they do stack with injury and tactical penalties, to a floor of −8.
+Read `worst_single_penalty`, not the sum of the `penalties` list, which shows each track
+separately. The last band of a track — Collapse, Terminal thirst — is unconsciousness
+rather than a modifier; `vitals` reports it under `incapacitated`, and it never weighs
+less than the band before it. Narrate collapse, not a hard roll.
 
 Sleeping rough, without a bedroll, at low sanity gives roughly a quarter of the recovery of
 safe sleep. An untreated wound prevents recovery entirely.
@@ -509,7 +513,8 @@ Three things to hold to:
 
 **Pain immunity is a trap, not a gift.** In the Insane band the character does not feel
 wounds. Track them silently and let the player learn from visible blood — "my leg is dark
-to the boot" — not from a hit point readout.
+to the boot" — not from a hit point readout. The bands below it, Psychotic and Lost, carry
+that band's shooting penalty too: further into madness is never steadier on the sights.
 
 **Compensated shock looks fine.** The first shock stage carries no penalty on purpose.
 Narrate pallor and a fast pulse, not weakness.
