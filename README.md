@@ -247,6 +247,7 @@ python3 wa playtest             # 10 full scenarios played end to end
 python3 wa gaps                 # can each domain actually be played?
 python3 wa smoke                # ~300 command paths, valid and hostile
 python3 wa stress               # writes, concurrency, rebuilds, migration idempotency
+python3 tools/stress.py --ports 16 --cycles 20  # deep isolated-writer multi-port sweep
 python3 tests/test_world.py     # complete world and engine regression suite
 python3 wa audit                # relational and domain integrity checks
 python3 wa scan                 # supernatural language and cross-table contradictions

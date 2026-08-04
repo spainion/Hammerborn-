@@ -924,6 +924,16 @@ def cmd_property(con, a):
     if not a.why:
         fail("a property transfer requires --why", "state sale, inheritance, seizure, gift, or judgement")
     owner_type = a.owner_type or "person"
+    owner_queries = {
+        "person": "SELECT 1 FROM npcs WHERE id=?",
+        "household": "SELECT 1 FROM households WHERE id=?",
+        "group": "SELECT 1 FROM social_groups WHERE id=? UNION SELECT 1 FROM political_bodies WHERE id=?",
+        "faction": "SELECT 1 FROM factions WHERE id=?",
+    }
+    params = (a.transfer, a.transfer) if owner_type == "group" else (a.transfer,)
+    if not con.execute(owner_queries[owner_type], params).fetchone():
+        fail(f"unknown {owner_type} owner '{a.transfer}'",
+             "inspect `society` and transfer only to a persisted person, household, group, or faction")
     preview = {"from": {"type": prop["owner_type"], "id": prop["owner_id"]},
                "to": {"type": owner_type, "id": a.transfer}, "basis": a.why}
     if a.commit:

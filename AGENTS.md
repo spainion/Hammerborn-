@@ -96,6 +96,11 @@ succession, then runs SQLite integrity checks and the complete world audit on ev
 Parallel writers never share a database. Use `--keep <directory>` only when failed campaign
 files are needed for diagnosis.
 
+For multi-port stress, run `python3 tools/stress.py --ports 8 --cycles 6`. Each port is a
+real isolated campaign database driven concurrently through skill learning, committed turns,
+society reads, elapsed world motion, ownership transfer, SQLite integrity, and the complete
+audit. Increase both values for deep release testing; ports must never share a writer database.
+
 Committed `elapse` calls also advance the living society. Households respond to material
 pressure, political bodies gain or lose legitimacy, and NPCs pursue their own stated aims
 and record new insights. These changes appear in `society_events` and `world_pulses`; do not

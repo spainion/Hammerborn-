@@ -1364,6 +1364,16 @@ def test_property_transfer_is_previewable_and_persists_a_claim_basis():
         con.close()
 
 
+def test_property_transfer_refuses_an_owner_the_world_does_not_contain():
+    result, code = _api(
+        "property", "--id", "prop_silt_stall9", "--transfer", "invented_owner",
+        "--owner-type", "person", "--why", "unsupported assertion", "--commit")
+    assert code == 1 and result["error"] == "unknown person owner 'invented_owner'"
+    con = __import__("sqlite3").connect(os.path.join(ROOT, "db", "wandering_age.db"))
+    assert con.execute("SELECT owner_id FROM properties WHERE id='prop_silt_stall9'").fetchone()[0] == "mara_quill"
+    con.close()
+
+
 if __name__ == "__main__":
     fns = [(n, f) for n, f in sorted(globals().items()) if n.startswith("test_")]
     failed = 0
