@@ -536,16 +536,18 @@ def test_every_effect_targets_something_real():
 
 
 def test_adhoc_rulings_are_recorded_for_promotion():
+    # a committed check now trains the skill, so this runs on a scratch copy rather than
+    # advancing the live character every time the suite is run
+    _db, api, tmp = _isolated("promotion")
     phrase = "test ruling for promotion coverage"
-    for _ in range(2):
-        _api("resolve", "--skill", "stealth", "--adhoc", f"-2:{phrase}", "--commit")
-    d, _ = _api("promote", "--threshold", "2")
-    found = [c for c in d["candidates"] if phrase in c["phrase"]]
-    assert found and found[0]["uses"] >= 2, "repeated ad hoc rulings are not being counted"
-    con = connect()
-    con.execute("DELETE FROM adhoc_log WHERE phrase LIKE ?", (f"%{phrase}%",))
-    con.commit()
-    con.close()
+    try:
+        for _ in range(2):
+            api("resolve", "--skill", "stealth", "--adhoc", f"-2:{phrase}", "--commit")
+        d, _ = api("promote", "--threshold", "2")
+        found = [c for c in d["candidates"] if phrase in c["phrase"]]
+        assert found and found[0]["uses"] >= 2, "repeated ad hoc rulings are not being counted"
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
 
 
 def test_shoot_accepts_a_described_scene():
@@ -553,6 +555,115 @@ def test_shoot_accepts_a_described_scene():
                 "--situation", "I brace against the rail and take careful aim")
     inferred = {m["modifier"] for m in d["inferred_from_situation"]}
     assert "braced" in inferred and "aimed_5s" in inferred
+
+
+def test_turn_takes_the_scene_into_account_like_resolve():
+    """The turn loop's own command must not force a choice between honest modifiers
+    and the progression only it used to award."""
+    db, api, tmp = _isolated("scene")
+    try:
+        d, code = api("turn", "--action", "I cut the valve free", "--skill", "engineering",
+                      "--dc", "14", "--situation", "working in the dark with no proper tools",
+                      "--mods", "rushed", "--adhoc", "-2:holding the hatch one-handed")
+        assert code == 0 and d["ok"], d
+        sources = [p["source"] for p in d["resolution"]["modifier_breakdown"]]
+        assert any("rushed" in s for s in sources), f"--mods never reached the roll: {sources}"
+        assert any("adhoc" in s for s in sources), f"--adhoc never reached the roll: {sources}"
+        inferred = {m["modifier"] for m in d["resolution"]["inferred_from_action"]}
+        assert {"improvised_tools", "no_light"} <= inferred, inferred
+        assert d["resolution"]["modifier"] == sum(p["value"] for p in
+                                                  d["resolution"]["modifier_breakdown"])
+        bad, _ = api("turn", "--action", "I talk him down", "--skill", "negotiate",
+                     "--mods", "not_a_real_modifier")
+        assert bad["unknown_modifiers"] == ["not_a_real_modifier"], \
+            "a mistyped modifier must be reported, not silently dropped"
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_every_resolution_route_trains_the_skill_it_exercises():
+    """`resolve --commit` used to award nothing, so honest modifiers cost the character
+    every scrap of advancement."""
+    db, api, tmp = _isolated("training")
+    try:
+        con = __import__("sqlite3").connect(db)
+        before = con.execute("SELECT COUNT(*) FROM action_history").fetchone()[0]
+        con.close()
+        preview, _ = api("resolve", "--skill", "negotiate", "--dc", "11")
+        assert preview["progression"]["committed"] is False
+        for _ in range(3):
+            d, code = api("resolve", "--skill", "negotiate", "--dc", "11",
+                          "--action", "I talk the quartermaster down", "--commit")
+            assert code == 0 and d["progression"]["committed"], d.get("progression")
+        shot, code = api("shoot", "--weapon", "slug_revolver", "--distance", "6", "--commit")
+        assert code == 0 and shot["progression"]["committed"], shot.get("progression")
+        con = __import__("sqlite3").connect(db)
+        row = con.execute("SELECT attempts,xp FROM skill_experience WHERE skill='negotiate'").fetchone()
+        gun = con.execute("SELECT attempts FROM skill_experience WHERE skill='gunplay'").fetchone()[0]
+        after = con.execute("SELECT COUNT(*) FROM action_history").fetchone()[0]
+        con.close()
+        assert row[0] == 3 and row[1] > 0, f"committed resolves left negotiate at {row}"
+        assert gun >= 1, "a committed shot did not train gunplay"
+        assert after == before + 4, "committed resolutions are missing from action_history"
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_adhoc_rulings_accumulate_from_every_command_that_takes_them():
+    """A ruling is a fact about the table, not the world: previewing one still teaches
+    the system, and `shoot` must stop discarding them."""
+    db, api, tmp = _isolated("rulings")
+    phrase = "braced against a hot boiler casing"
+    try:
+        api("resolve", "--skill", "engineering", "--adhoc", f"-2:{phrase}")
+        api("shoot", "--weapon", "slug_revolver", "--distance", "6",
+            "--adhoc", f"-2:{phrase}")
+        api("turn", "--action", "I work the coupling", "--skill", "engineering",
+            "--adhoc", f"-2:{phrase}")
+        d, _ = api("promote", "--threshold", "3")
+        found = [c for c in d["candidates"] if phrase in c["phrase"]]
+        assert found and found[0]["uses"] >= 3, \
+            f"rulings from resolve, shoot and turn did not accumulate: {d['candidates']}"
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_a_critical_hit_is_not_an_ordinary_hit():
+    """A natural 20 reached the wound tables looking exactly like any other hit."""
+    con = connect(readonly=True)
+    throat_mult = con.execute("SELECT dmg_mult FROM hit_zones WHERE zone='throat'").fetchone()[0]
+    con.close()
+    crit = ordinary = None
+    for _ in range(400):
+        d, _ = _api("shoot", "--weapon", "slug_revolver", "--distance", "6", "--zone", "carotid")
+        if d["outcome"] == "critical" and not crit:
+            crit = d
+        elif d["outcome"] == "hit" and not ordinary:
+            ordinary = d
+        if crit and ordinary:
+            break
+    assert crit, "no natural 20 in 400 shots; the resolver is broken"
+    assert ordinary and "critical_effect" not in ordinary, "an ordinary hit claims a critical"
+    effect = crit["critical_effect"]
+    assert effect["zone"] == "throat" and effect["damage_multiplier"] == throat_mult, effect
+    assert effect["maximum_damage"] >= effect["rolled_damage"]
+    assert effect["damage_applied"] == max(effect["rolled_damage"],
+                                           round(effect["maximum_damage"] * throat_mult))
+    assert effect["damage_applied"] > effect["rolled_damage"] or effect["rolled_damage_kept"]
+    assert crit["damage_roll"]["raw"] == effect["damage_applied"], \
+        "the critical never reached the trauma resolver"
+    assert effect["zone_effect"] and effect["rule"], "a critical with nothing to narrate"
+
+
+def test_a_critical_check_states_what_it_gives():
+    for _ in range(400):
+        d, _ = _api("resolve", "--skill", "negotiate", "--dc", "11")
+        if d["outcome"] == "critical":
+            effect = d["critical_effect"]
+            assert "20" in effect["rule"], effect
+            assert effect["counts_as"] and effect["damage"] is None
+            return
+    raise AssertionError("no natural 20 in 400 checks; the resolver is broken")
 
 
 # ------------------------------------------------------------------ narrative and voice
