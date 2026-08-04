@@ -96,9 +96,15 @@ def advance_world_days(con, days: int) -> dict:
     expired = []
     for hook in rows(con, "SELECT * FROM hooks WHERE resolved=0 AND clock_days IS NOT NULL"):
         elapsed = hook["elapsed"] + days
-        con.execute("UPDATE hooks SET elapsed=? WHERE id=?", (elapsed, hook["id"]))
-        if hook["clock_days"] - elapsed <= 0:
+        if elapsed >= hook["clock_days"]:
+            # A clock comes due once. Marking it resolved is what stops the same blood-feud
+            # being narrated on every later elapse, and clamping elapsed to the clock keeps
+            # the hook inside its own span instead of drifting past it forever.
+            con.execute("UPDATE hooks SET elapsed=?, resolved=1 WHERE id=?",
+                        (hook["clock_days"], hook["id"]))
             expired.append(hook["id"])
+        else:
+            con.execute("UPDATE hooks SET elapsed=? WHERE id=?", (elapsed, hook["id"]))
     society_events = _advance_society(con, start_day, day) if days else []
     return {"day": day, "expired_clocks": expired, "society_events": society_events}
 
@@ -1470,23 +1476,70 @@ def cmd_person(con, a):
                          "wa api forge define --table npcs if they matter.")})
 
 
+_DELAY_DICE = re.compile(r"(\d+)\s*d\s*(\d+)\s*([+-]\s*\d+)?")
+_DELAY_RANGE = re.compile(r"(\d+)\s*(?:-|to)\s*(\d+)")
+_DELAY_NUMBER = re.compile(r"(\d+)")
+
+
+def propagation_delay(text) -> dict:
+    """Read a propagation rule's free-text delay as a number of days.
+
+    The column holds the phrasing a GM wrote rather than a number - '1d6+2 days',
+    '3-7 days', '1-4 weeks', 'immediate'. Taking the first bare integer token collapsed
+    every rule onto the same day, so none of the documented timings held. Dice are
+    rolled, ranges are rolled between their ends, and weeks are weeks.
+    """
+    raw = str(text or "").strip().lower()
+    unit = 7 if "week" in raw else 1
+    if not raw or "immediate" in raw or "at once" in raw or "hour" in raw:
+        return {"days": 0, "text": text, "read_as": "immediate"}
+    m = _DELAY_DICE.search(raw)
+    if m:
+        count, sides = int(m.group(1)), int(m.group(2))
+        bonus = int(re.sub(r"\s+", "", m.group(3) or "0"))
+        rolled = sum(random.randint(1, sides) for _ in range(count)) + bonus
+        return {"days": max(0, rolled) * unit, "text": text,
+                "read_as": f"{count}d{sides}" + (f"{bonus:+d}" if bonus else "")}
+    m = _DELAY_RANGE.search(raw)
+    if m:
+        lo, hi = sorted((int(m.group(1)), int(m.group(2))))
+        return {"days": random.randint(lo * unit, hi * unit), "text": text,
+                "read_as": f"{lo}-{hi} " + ("weeks" if unit == 7 else "days")}
+    m = _DELAY_NUMBER.search(raw)
+    if m:
+        return {"days": int(m.group(1)) * unit, "text": text, "read_as": m.group(1)}
+    # A unit with no quantity - a bare 'days' - is still a real interval. Roll it rather
+    # than assert a precision the text does not carry.
+    return {"days": random.randint(1, 6) * unit, "text": text, "read_as": "1d6"}
+
+
 def cmd_ripple(con, a):
     """Propagate a consequence outward, so the world reacts without being reminded."""
     day = int(save_get(con, "day", 1))
-    rules = rows(con, "SELECT * FROM propagation_rules WHERE trigger LIKE ?", (f"%{a.event}%",)) \
-        if a.event else rows(con, "SELECT * FROM propagation_rules")
+    catalogue = rows(con, "SELECT * FROM propagation_rules")
+    if a.event:
+        rules = rows(con, "SELECT * FROM propagation_rules WHERE trigger LIKE ? OR id LIKE ?",
+                     (f"%{a.event}%", f"%{a.event}%"))
+        # An event nothing recognises must refuse, not report success over an empty queue.
+        if not rules:
+            fail(f"no propagation rule matches event '{a.event}'",
+                 "triggers: " + "; ".join(f"{r['id']} ({r['trigger']})" for r in catalogue))
+    else:
+        rules = catalogue
+    if a.commit and not a.subject:
+        fail("a ripple needs a subject to attach the consequence to",
+             'example: --event "named character dies" --subject wick --commit')
     queued = []
     if a.subject and a.commit:
         for r in rules:
-            delay = 3
-            for tok in str(r["delay"]).split():
-                if tok.isdigit():
-                    delay = int(tok)
-                    break
+            delay = propagation_delay(r["delay"])
+            due = day + delay["days"]
             con.execute("""INSERT INTO pending_consequences(due_day,source,kind,detail)
                            VALUES(?,?,?,?)""",
-                        (day + delay, a.subject, r["id"], r["effect"]))
-            queued.append({"rule": r["id"], "due_day": day + delay, "effect": r["effect"]})
+                        (due, a.subject, r["id"], r["effect"]))
+            queued.append({"rule": r["id"], "due_day": due, "delay_days": delay["days"],
+                           "delay": delay["text"], "read_as": delay["read_as"],
+                           "effect": r["effect"]})
         con.commit()
     kin = rows(con, "SELECT * FROM relationships WHERE a LIKE ? OR b LIKE ?",
                (f"%{a.subject}%", f"%{a.subject}%")) if a.subject else []
@@ -1803,13 +1856,35 @@ def cmd_scene(con, a):
         fail("a scene summary must say what happened",
              'example: --summary "Vell hailed over a relay and did not fire."')
     day = int(save_get(con, "day", 1))
+    # Resolve the thread before writing anything: a next-beat aimed at a thread that does
+    # not exist used to vanish silently, which is how continuity quietly goes missing.
+    thread, opened = None, None
+    if a.thread:
+        matches = rows(con, "SELECT id FROM narrative_threads WHERE id=?", (a.thread,)) or rows(
+            con, "SELECT id FROM narrative_threads WHERE id LIKE ? OR title LIKE ?",
+            (f"%{a.thread}%", f"%{a.thread}%"))
+        if len(matches) > 1:
+            fail(f"'{a.thread}' matches more than one thread",
+                 "name one of: " + ", ".join(r["id"] for r in matches))
+        if not matches and not a.new_thread:
+            fail(f"no narrative thread '{a.thread}'",
+                 "threads: " + ", ".join(r["id"] for r in con.execute(
+                     "SELECT id FROM narrative_threads ORDER BY id")) +
+                 "; pass --new-thread to open this one")
+        thread = matches[0]["id"] if matches else a.thread
+        opened = None if matches else thread
     con.execute("INSERT INTO scene_log(day,place,participants,summary,unresolved) VALUES(?,?,?,?,?)",
                 (day, a.place or "", a.participants or "", a.summary, a.unresolved or ""))
-    if a.thread:
+    if opened:
+        con.execute("INSERT INTO narrative_threads(id,title,status,introduced_day,"
+                    "last_touched_day,summary,next_beat,weight) VALUES(?,?,'open',?,?,?,?,1)",
+                    (opened, a.thread_title or opened, day, day, a.summary, a.next_beat))
+    elif thread:
         con.execute("UPDATE narrative_threads SET last_touched_day=?, next_beat=COALESCE(?,next_beat) "
-                    "WHERE id LIKE ?", (day, a.next_beat, f"%{a.thread}%"))
+                    "WHERE id=?", (day, a.next_beat, thread))
     con.commit()
     out({"ok": True, "logged": {"day": day, "place": a.place, "summary": a.summary},
+         "thread": thread, "thread_opened": opened,
          "threads_open": [dict(r) for r in con.execute(
              "SELECT id,title,next_beat FROM narrative_threads WHERE status='open'")]})
 
@@ -2413,6 +2488,8 @@ def main(argv=None):
     sc = sub.add_parser("scene"); sc.add_argument("--summary", required=True)
     sc.add_argument("--place"); sc.add_argument("--participants"); sc.add_argument("--unresolved")
     sc.add_argument("--thread"); sc.add_argument("--next-beat", dest="next_beat")
+    sc.add_argument("--new-thread", dest="new_thread", action="store_true")
+    sc.add_argument("--thread-title", dest="thread_title")
     sub.add_parser("threads")
     sub.add_parser("vitals")
     sl = sub.add_parser("sleep"); sl.add_argument("--hours", type=float, default=8)
