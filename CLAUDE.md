@@ -316,6 +316,11 @@ wa grow ruling "Player vented a deck" "Treated as vent_a_deck; kin inherit a blo
 
 The next `wa api act --act vent_a_deck` resolves correctly with no rebuild.
 
+`wa grow` checks its references before it writes. An unknown anatomical location, severity,
+faction, culture or act is refused with the valid values listed, rather than written and
+left for `wa audit` to find later. It also refuses to overwrite existing canon — pass
+`--replace` when you mean to revise something that is already there.
+
 ---
 
 ## Growing the world mid-session

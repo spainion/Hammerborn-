@@ -1323,6 +1323,86 @@ def test_living_society_covers_ownership_families_politics_and_new_city_types():
     con.close()
 
 
+def test_console_writes_leave_the_world_auditable():
+    """Every documented console write must keep the invariants the audit enforces."""
+    with tempfile.TemporaryDirectory() as tmp:
+        db = os.path.join(tmp, "console_writes.db")
+        shutil.copy(os.path.join(ROOT, "db", "wandering_age.db"), db)
+        env = dict(os.environ, WANDERING_AGE_DB=db)
+
+        def wa(*args):
+            proc = subprocess.run([sys.executable, os.path.join(ROOT, "wa"), *args],
+                                  cwd=ROOT, env=env, capture_output=True, text=True)
+            assert "Traceback" not in proc.stderr, f"wa {' '.join(args)}: {proc.stderr[-300:]}"
+            return proc
+
+        # add-npc names its columns, so a new column on npcs cannot break it again
+        assert wa("add-npc", "tester|Tester|alive|Cragmaw|neutral|a note").returncode == 0
+        con = __import__("sqlite3").connect(db)
+        row = con.execute("SELECT name,loc,note FROM npcs WHERE id='tester'").fetchone()
+        con.close()
+        assert row == ("Tester", "Cragmaw", "a note")
+
+        # standing is bounded; the audit rejects anything outside -100..100
+        for _ in range(4):
+            wa("rep", "cinderkin", "-60")
+        wa("rep", "cinderkin", "500")
+        con = __import__("sqlite3").connect(db)
+        rep = con.execute("SELECT player_rep FROM factions WHERE id='cinderkin'").fetchone()[0]
+        con.close()
+        assert -100 <= rep <= 100, f"rep drifted out of range: {rep}"
+
+        unknown = wa("rep", "nosuchfaction", "-5")
+        assert unknown.returncode == 1 and "no faction matching" in unknown.stdout
+
+        audited = subprocess.run([sys.executable, os.path.join(ROOT, "tools", "audit.py")],
+                                 cwd=ROOT, env=env, capture_output=True, text=True)
+        assert audited.returncode == 0, audited.stdout[-500:]
+
+
+def test_grow_refuses_writes_that_would_break_the_world():
+    """`wa grow` is the documented mid-session path; it must not corrupt canon silently."""
+    with tempfile.TemporaryDirectory() as tmp:
+        db = os.path.join(tmp, "grow.db")
+        shutil.copy(os.path.join(ROOT, "db", "wandering_age.db"), db)
+        env = dict(os.environ, WANDERING_AGE_DB=db)
+
+        def grow(*args):
+            return subprocess.run([sys.executable, os.path.join(ROOT, "wa"), "grow", *args],
+                                  cwd=ROOT, env=env, capture_output=True, text=True)
+
+        # references the audit enforces are checked before the write, with valid values offered
+        for args, wanted in (
+                (("wound", "vent_burn|lung|thermal|severe|3|a|b|c|d"), "anatomical location"),
+                (("wound", "vent_burn|chest|thermal|mild|3|a|b|c|d"), "severity"),
+                (("tech", "scrubber|guild|S|filtration|p|e|w|common|40"), "faction"),
+                (("weigh", "culture", "nowhere_folk", "kill_stranger", "2.0", "x"), "culture"),
+                (("weigh", "coven", "skyborn", "kill_stranger", "2.0", "x"), "source type"),
+                (("weigh", "culture", "skyborn", "no_such_act", "2.0", "x"), "act")):
+            proc = grow(*args)
+            assert proc.returncode == 1, f"{args[0]} accepted a broken reference"
+            assert "refused" in proc.stderr and wanted in proc.stderr, proc.stderr
+
+        # existing canon is not silently replaced
+        clobber = grow("culture", "skyborn|Clobbered|nowhere|nothing||||")
+        assert clobber.returncode == 1 and "already exists" in clobber.stderr
+        con = __import__("sqlite3").connect(db)
+        creed = con.execute("SELECT creed FROM cultures WHERE id='skyborn'").fetchone()[0]
+        con.close()
+        assert creed != "nothing", "grow overwrote a core culture without being asked"
+        assert grow("culture", "skyborn|Deliberate|nowhere|on purpose||||",
+                    "--replace").returncode == 0
+
+        # a valid write still lands, and says what the new culture is still missing
+        made = grow("culture", "tide_born|Tide-born|drowned_coast|The water keeps its own|"
+                               "Killing ashore is no crime|The tide|Drowning a kinsman|On the shelf")
+        assert made.returncode == 0 and "added" in made.stdout
+        assert "no voice" in made.stdout and "no teachings" in made.stdout
+
+        valid = grow("wound", "vent_burn|chest|thermal|severe|3|Scalding|3 HP/round|Seal it|Drowns")
+        assert valid.returncode == 0, valid.stderr
+
+
 def test_saving_an_isolated_session_never_overwrites_the_canonical_dump():
     """`wa save` on a --db session must write beside that database, not over the repo's truth."""
     canonical_sql = os.path.join(ROOT, "db", "wandering_age.sql")

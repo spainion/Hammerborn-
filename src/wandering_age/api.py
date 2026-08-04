@@ -2429,7 +2429,10 @@ def main(argv=None):
     si.add_argument("--context")
     pr = sub.add_parser("promote"); pr.add_argument("--threshold", type=int, default=2)
     br = sub.add_parser("brief"); br.add_argument("--place"); br.add_argument("--npc")
-    br.add_argument("--about"); br.add_argument("--budget", type=int)
+    br.add_argument("--about")
+    br.add_argument("--budget", type=int,
+                    help="maximum size of the brief in TOKENS (default 1800). Note "
+                         "`wa context --budget` counts characters instead.")
     sub.add_parser("origins")
     cr = sub.add_parser("create"); cr.add_argument("--origin"); cr.add_argument("--name")
     cr.add_argument("--successor", action="store_true"); cr.add_argument("--commit", action="store_true")

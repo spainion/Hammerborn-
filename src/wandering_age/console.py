@@ -406,7 +406,10 @@ def main():
     elif k == "add-lore":
         p = split(a[1], 4); q("INSERT OR REPLACE INTO lore VALUES(?,?,?,?)", p); con.commit(); print("lore added")
     elif k == "add-npc":
-        p = split(a[1], 6); q("INSERT OR REPLACE INTO npcs VALUES(?,?,?,?,?,0,?)", p); con.commit(); print("npc added")
+        # name the columns: a positional INSERT breaks the moment the table grows one
+        p = split(a[1], 6)
+        q("INSERT OR REPLACE INTO npcs(id,name,status,loc,disposition,ghost,note) "
+          "VALUES(?,?,?,?,?,0,?)", p); con.commit(); print("npc added")
     elif k == "add-rule":
         p = split(a[1], 2); q("INSERT INTO rules(category,rule) VALUES(?,?)", p); con.commit(); print("rule added")
     elif k == "add-hook":
@@ -422,9 +425,20 @@ def main():
     elif k == "clear-threat":
         q("DELETE FROM threats WHERE threat LIKE ?", (f"%{' '.join(a[1:])}%",)); con.commit(); print("threat cleared")
     elif k == "rep":
-        q("UPDATE factions SET player_rep=player_rep+? WHERE id LIKE ?", (int(a[2]), f"%{a[1]}%")); con.commit()
-        r = q("SELECT id,player_rep FROM factions WHERE id LIKE ?", (f"%{a[1]}%",)).fetchone()
-        print(f"{r['id']} rep now {r['player_rep']:+d}"); logit(f"rep {r['id']} {int(a[2]):+d}")
+        hits = q("SELECT id,player_rep FROM factions WHERE id LIKE ?", (f"%{a[1]}%",)).fetchall()
+        if not hits:
+            print(f"no faction matching '{a[1]}'")
+            print("  known: " + ", ".join(r["id"] for r in q("SELECT id FROM factions")))
+            sys.exit(1)
+        delta = int(a[2])
+        for r in hits:
+            # standing runs -100..100; letting it drift past that breaks the audit
+            new = max(-100, min(100, r["player_rep"] + delta))
+            q("UPDATE factions SET player_rep=? WHERE id=?", (new, r["id"]))
+            clamped = "  (clamped; standing runs -100..100)" if new != r["player_rep"] + delta else ""
+            print(f"{r['id']} rep now {new:+d}{clamped}")
+            logit(f"rep {r['id']} {delta:+d} -> {new}")
+        con.commit()
     elif k == "skill": cmd_skill(a[1], a[2] if len(a) > 2 else None)
     elif k == "attack": cmd_attack(a[1], a[2] if len(a) > 2 else "gunplay")
     elif k == "zones":
