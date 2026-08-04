@@ -443,7 +443,22 @@ def cmd_wound(con, a):
             "SELECT DISTINCT mechanism FROM wounds WHERE location=? ORDER BY mechanism", (an["location"],)
         )]
         fail(f"no {a.mechanism!r} wound for {an['location']}", "valid mechanisms: " + ", ".join(valid))
-    w = random.choice(cands)
+    # `incoming` and `shoot` have already rolled which structure was struck and read the
+    # wound off it. Re-rolling here would resolve severity twice and let the second roll
+    # quietly overrule the first, so a caller may name the row it was handed.
+    requested_wound = getattr(a, "wound", None)
+    if requested_wound:
+        named = one(con, "SELECT * FROM wounds WHERE id=?", (requested_wound,))
+        if not named:
+            fail(f"unknown wound '{requested_wound}'",
+                 "valid for this location: " + ", ".join(sorted(c["id"] for c in cands)))
+        if named["location"] != an["location"]:
+            fail(f"{named['id']} is a {named['location']} wound, not a {an['location']} one",
+                 "pass --location " + named["location"] + ", or drop --wound")
+        w = named
+        generic = named["mechanism"] == "any"
+    else:
+        w = random.choice(cands)
     cost = _wound_hp_cost(con, w)
     hp = int(save_get(con, "hp", 0) or 0)
     res = {"ok": True, "anatomy": an, "mechanism": mechanism,
@@ -1370,11 +1385,14 @@ def cmd_property(con, a):
 
 # ----------------------------------------------------------------- groups and flight
 
-def cmd_group(con, a):
-    """Resolve the arithmetic of a fight with more than two people in it."""
-    if a.enemies < 0 or a.allies < 0:
-        fail("combatant counts cannot be negative", "--enemies 4 --allies 1")
-    enemies, allies = min(a.enemies, 200), min(a.allies, 200)
+def _group_defence(con, enemies: int, allies: int):
+    """How much harder it is to defend against this many, with this much help.
+
+    Extracted so that a defence penalty computed here and an attacker's bonus computed in
+    `incoming` are the same arithmetic read off `group_rules`, rather than two numbers that
+    happen to agree today.
+    """
+    enemies, allies = min(enemies, 200), min(allies, 200)
     mods, notes = [], []
     if enemies >= 3:
         v = -4 - max(0, enemies - 3)
@@ -1384,7 +1402,14 @@ def cmd_group(con, a):
         mods.append({"source": "outnumbered 2:1", "value": -2})
     if allies:
         mods.append({"source": f"{allies} ally/allies engaged", "value": min(3, allies)})
-    total = sum(m["value"] for m in mods)
+    return enemies, allies, mods, notes, sum(m["value"] for m in mods)
+
+
+def cmd_group(con, a):
+    """Resolve the arithmetic of a fight with more than two people in it."""
+    if a.enemies < 0 or a.allies < 0:
+        fail("combatant counts cannot be negative", "--enemies 4 --allies 1")
+    enemies, allies, mods, notes, total = _group_defence(con, a.enemies, a.allies)
     mor = _level(con, "morale", a.morale) if a.morale is not None else None
     res = {"ok": True, "enemies": enemies, "allies": allies,
            "defence_modifier": total, "components": mods, "notes": notes,
@@ -2443,9 +2468,13 @@ def cmd_situation(con, a):
     skill_id = a.skill or "gunplay"
     sk = one(con, "SELECT * FROM skills WHERE id LIKE ?", (f"%{skill_id}%",))
     skill_id = sk["id"] if sk else skill_id
-    ident_applied, ident_skipped = _identity_effects(con, skill_id,
-                                                     _skill_class(skill_id), declared)
-    auto = _automatic_mods(con, skill_id)
+    # A scene described from the enemy's side is not the player's roll. Their traits and
+    # the player's bleeding, madness and thirst have no business in it — read literally,
+    # that used to hand a raider the player's wounds as a penalty on their own shot.
+    incoming = bool(getattr(a, "incoming", False))
+    ident_applied, ident_skipped = ([], []) if incoming else _identity_effects(
+        con, skill_id, _skill_class(skill_id), declared)
+    auto = [] if incoming else _automatic_mods(con, skill_id)
     total = (sum(m["value"] for m in chosen) + sum(e["value"] for e in ident_applied)
              + sum(x["value"] for x in auto))
     mods = ",".join(m["modifier"] for m in chosen)
@@ -2465,10 +2494,21 @@ def cmd_situation(con, a):
                           % (skill_id, f" --mods {mods}" if mods else "",
                              (a.text or "").replace('"', "'"))),
            "note": "nothing here is committed; pass the same text to resolve or shoot"}
-    if assumed:
+    if incoming:
+        res["reading"] = "incoming"
+        res["excluded"] = ("the player character's sanity band, untreated bleeding, survival "
+                           "penalties and identity effects. They belong to the player's own "
+                           "rolls, not to a shot taken at them.")
+        res["apply_with"] = ("wa api incoming --attacker <enemy id> --distance <m> "
+                             "--situation \"%s\"" % (a.text or "").replace('"', "'"))
+        res["note"] = ("nothing here is committed; pass the same text to `incoming`, which "
+                       "resolves the attacker from the enemies table and rolls the hit "
+                       "location itself")
+    elif assumed:
         res["assumption"] = ("no --skill was given, so gunplay was assumed: ranged "
                              "modifiers and the sanity band's shooting penalty are "
-                             "included. Pass --skill for a social or technical scene.")
+                             "included. Pass --skill for a social or technical scene. "
+                             "If this is the enemy shooting at you, pass --incoming.")
     out(res)
 
 
@@ -2886,6 +2926,505 @@ def cmd_anatomy(con, a):
          "aim_tables": [r["aim"] for r in con.execute("SELECT DISTINCT aim FROM hit_distribution")]})
 
 
+# ----------------------------------------------------------------- fire coming the other way
+#
+# `shoot`, `attack`, `resolve` and `situation` all resolve from the player character's
+# sheet: their skill ranks, their sanity band, their bleed rate, their thirst. That is
+# correct for a shot the player takes and catastrophic for a shot taken at them, because
+# it leaves the game master to choose the hit location by hand — and choosing the location
+# is choosing the severity, which is choosing whether the player lives.
+#
+# `incoming` is the other direction. The attacker's competence comes off the `enemies`
+# table or is stated outright; the hit location still falls out of the same d100
+# `hit_distribution` roll, so the engine decides what was struck and how badly. Nothing
+# about the player's madness or dehydration touches the attacker's roll. What the player
+# contributes is their defence: the cover they are actually behind, the armour they are
+# actually wearing, whether they saw it coming, and how badly they are already hurt.
+
+
+def _broad_region(parent: str) -> str:
+    """The coarse region the texture and armour tables speak in."""
+    return ("head" if parent in ("skull", "face", "throat")
+            else "torso" if parent in ("chest", "abdomen", "pelvis", "spine")
+            else "arm" if parent in ("upper_arm", "hand")
+            else "leg" if parent in ("thigh", "knee", "shin", "foot")
+            else "limb")
+
+
+def _violence_texture(con, damage_type: str, parent: str):
+    """The narration material for this damage type against this region."""
+    broad = _broad_region(parent)
+    for dt in (damage_type, {"cleaving": "cutting", "hooking": "cutting"}.get(damage_type)):
+        if not dt:
+            continue
+        tx = one(con, "SELECT * FROM violence_texture WHERE damage_type=? AND region=?",
+                 (dt, broad)) or \
+            one(con, "SELECT * FROM violence_texture WHERE damage_type=? AND region='any'", (dt,))
+        if tx:
+            return tx
+    return None
+
+
+def _wound_for_structure(con, sub, damage_type):
+    """The wound a structure yields, chosen by what struck it — the same selection
+    `shoot` makes, so a club never produces a gunshot wound."""
+    candidates = [h.strip() for h in (sub["wound_hint"] or "").split("/") if h.strip()]
+    wanted = WEAPON_MECHANISM.get((damage_type or "").lower())
+    if wanted and len(candidates) > 1:
+        for candidate in candidates:
+            row = one(con, "SELECT * FROM wounds WHERE id=?", (candidate,))
+            if row and row["mechanism"] in (wanted, "any"):
+                return row
+    return one(con, "SELECT * FROM wounds WHERE id=?", (candidates[0],)) if candidates else None
+
+
+def _attacker_profile(con, a):
+    """Who is attacking, and how good they are. Read off the `enemies` table, or stated
+    outright — never taken from the player's sheet, which is the whole point."""
+    listing = ", ".join(r["id"] for r in con.execute("SELECT id FROM enemies ORDER BY id"))
+    enemy = None
+    if a.attacker:
+        enemy = one(con, "SELECT * FROM enemies WHERE id=? OR id LIKE ? OR name LIKE ?",
+                    (a.attacker, f"%{a.attacker}%", f"%{a.attacker}%"))
+        if not enemy and a.attack_bonus is None:
+            fail(f"no enemy type matching '{a.attacker}'",
+                 f"list: {listing}. Or state this attacker's competence with --attack-bonus, "
+                 "or add the type: wa api forge define --table enemies --data '{...}'")
+    if enemy is None and a.attack_bonus is None:
+        fail("an incoming attack needs an attacker whose competence the tables know",
+             f"--attacker <one of: {listing}>, or --attack-bonus <n> to state it outright")
+    if a.attack_bonus is not None:
+        name = (enemy["name"] if enemy else a.attacker) or "the attacker"
+        return enemy, a.attack_bonus, {"source": f"{name} attack (stated)",
+                                       "value": a.attack_bonus,
+                                       "guidance": "game master's stated competence for "
+                                                   "this attacker, not a table value"}
+    match = re.search(r"[-+]?\d+", enemy["attack"] or "")
+    if not match:
+        fail(f"{enemy['id']} has no readable attack bonus (attack={enemy['attack']!r})",
+             "fix the row, or pass --attack-bonus to state it for this exchange")
+    bonus = int(match.group())
+    return enemy, bonus, {"source": f"{enemy['name']} attack {enemy['attack']}",
+                          "value": bonus, "guidance": enemy["tactics"] or ""}
+
+
+def _weapon_for_attacker(con, con_weapon, enemy):
+    """The weapon in the attacker's hands. Stated, or read out of the enemy row's damage
+    line, which names it — '2d6 slug-rifle'. Never guessed."""
+    listing = ", ".join(r["id"] for r in con.execute("SELECT id FROM weapons ORDER BY id"))
+    if con_weapon:
+        w = one(con, "SELECT * FROM weapons WHERE id LIKE ? OR name LIKE ?",
+                (f"%{con_weapon}%", f"%{con_weapon}%"))
+        if not w:
+            fail(f"no weapon matching '{con_weapon}'", "list: " + listing)
+        return w, "stated with --weapon"
+    if not enemy:
+        fail("no weapon given and no enemy row to read one from",
+             "pass --weapon <id>; list: " + listing)
+    text = re.sub(r"[^a-z ]+", " ", re.sub(r"\d+d\d+", " ", (enemy["dmg"] or "").lower()))
+    words = set(text.split())
+    scored = []
+    for w in con.execute("SELECT * FROM weapons"):
+        tokens = set(re.split(r"[^a-z]+", (w["id"] + " " + w["name"]).lower())) - {""}
+        score = len(tokens & words)
+        if score:
+            scored.append((score, dict(w)))
+    best = max((s for s, _ in scored), default=0)
+    top = [w for s, w in scored if s == best]
+    if not top:
+        fail(f"{enemy['id']}'s damage line {enemy['dmg']!r} names no weapon in the weapons table",
+             "pass --weapon <id>, or define the weapon: "
+             "wa api forge define --table weapons --data '{...}'. list: " + listing)
+    if len(top) > 1:
+        fail(f"{enemy['dmg']!r} matches more than one weapon",
+             "pass --weapon <id>; candidates: " + ", ".join(w["id"] for w in top))
+    return top[0], f"read from {enemy['id']}'s damage line {enemy['dmg']!r}"
+
+
+ARMOUR_REGION_WORDS = {
+    "skull": {"skull", "head"}, "face": {"face", "head"}, "throat": {"throat", "neck", "head"},
+    "chest": {"torso", "chest", "shoulders"}, "abdomen": {"torso", "abdomen", "belly"},
+    "pelvis": {"torso", "pelvis", "hips"}, "spine": {"torso", "back", "spine"},
+    "upper_arm": {"arm", "arms", "shoulders"}, "hand": {"hand", "hands", "arm", "arms"},
+    "thigh": {"thigh", "thighs", "leg", "legs"}, "knee": {"knee", "knees", "leg", "legs"},
+    "shin": {"shin", "shins", "leg", "legs"}, "foot": {"foot", "feet", "leg", "legs"},
+}
+
+
+def _armour_covers(covers: str, parent: str) -> bool:
+    text = (covers or "").lower()
+    if "everything but the head" in text:
+        return _broad_region(parent) != "head"
+    if text.strip() == "everything":
+        return True
+    words = set(re.split(r"[^a-z]+", text)) - {""}
+    return bool(words & ARMOUR_REGION_WORDS.get(parent, {parent}))
+
+
+def _stated_armour(con, requested):
+    """Validate `--defender-armour` before a die is rolled, so a typo is refused rather
+    than surfacing only on the hits."""
+    if requested is None:
+        return None
+    if requested.strip().lower() in ("none", "0", "-"):
+        return "none"
+    r = one(con, "SELECT * FROM armour WHERE id LIKE ? OR name LIKE ?",
+            (f"%{requested}%", f"%{requested}%"))
+    if not r:
+        fail(f"no armour matching '{requested}'",
+             "list: none, " + ", ".join(x["id"] for x in con.execute("SELECT id FROM armour")))
+    return r["id"]
+
+
+def _defender_armour(con, requested, sub, worn_from_inventory: bool):
+    """What is between the round and the tissue. Stated, or the armour the defender is
+    actually carrying where it covers the struck region, or the structure's typical value."""
+    if requested is not None:
+        if requested == "none":
+            return 0, "stated: no armour"
+        r = one(con, "SELECT * FROM armour WHERE id=?", (requested,))
+        if not _armour_covers(r["covers"], sub["parent"]):
+            return 0, f"{r['name']} covers {r['covers']}, not the {sub['name'].lower()}"
+        return r["value"], f"stated: {r['name']} ({r['covers']})"
+    if worn_from_inventory:
+        best = None
+        for item in con.execute("SELECT item FROM inventory"):
+            r = one(con, "SELECT * FROM armour WHERE id=?", (item["item"],))
+            if r and _armour_covers(r["covers"], sub["parent"]):
+                if best is None or r["value"] > best["value"]:
+                    best = r
+        if best:
+            return best["value"], f"worn: {best['name']} ({best['covers']})"
+    return sub["armour_typical"], (
+        f"typical for the {sub['name'].lower()} — nothing in the defender's kit covers it; "
+        "pass --defender-armour none if they are in shirtsleeves")
+
+
+def cmd_incoming(con, a):
+    """An attack made *at* the player character, or between two NPCs.
+
+    Everything about the attacker is stated or read from the enemies table. Everything
+    about the defence is read from live state or stated. The player's wounds, sanity band
+    and survival penalties never reach the attacker's roll — they are the reason the
+    player is in trouble, not the reason the raider can shoot.
+    """
+    if a.distance is not None and a.distance < 0:
+        fail("distance cannot be negative", "--distance is measured in metres")
+    valid_aims = {r["aim"] for r in con.execute("SELECT DISTINCT aim FROM hit_distribution")}
+    if a.aim not in valid_aims:
+        fail(f"unknown aim distribution '{a.aim}'", "valid: " + ", ".join(sorted(valid_aims)))
+    if a.attackers < 1 or a.defender_allies < 0:
+        fail("combatant counts are wrong",
+             "--attackers is at least 1; --defender-allies cannot be negative")
+
+    enemy, _bonus, attack_part = _attacker_profile(con, a)
+    wpn, weapon_source = _weapon_for_attacker(con, a.weapon, enemy)
+    stated_armour = _stated_armour(con, a.defender_armour)
+    target = a.target or "player"
+    at_the_player = target.strip().lower() in ("player", "me", "the player", "pc")
+
+    band_row = None
+    if a.distance is not None:
+        eff, mx = wpn["effective_m"], wpn["max_m"]
+        key = ("point_blank" if a.distance <= 2 else "close" if a.distance <= eff / 4
+               else "effective" if a.distance <= eff else "long" if a.distance <= eff * 2
+               else "extreme" if a.distance <= mx else "beyond")
+        band_row = one(con, "SELECT * FROM range_bands WHERE band=?", (key,))
+        if band_row["modifier"] == -99:
+            out({"ok": True, "attacker": enemy["name"] if enemy else (a.attacker or "the attacker"),
+                 "weapon": wpn["name"], "range_band": key, "outcome": "out_of_range",
+                 "distance_m": a.distance, "max_m": mx,
+                 "note": "the round will not reach; narrate the shot falling short, not a miss"})
+
+    applies = applies_class_for(wpn)
+    parts = [attack_part, {"source": f"{wpn['name']} handling", "value": wpn["handling"]}]
+    if band_row:
+        parts.append({"source": f"range {band_row['band']} ({a.distance}m)",
+                      "value": band_row["modifier"]})
+
+    applied, _t, unknown, mismatched = _collect_mods(con, a.mods, a.adhoc, applies)
+    parts.extend({"source": m["id"], "value": m["value"], "guidance": m["guidance"]}
+                 for m in applied)
+    categories = {m.get("category") for m in applied}
+
+    inferred = []
+    if a.situation:
+        chosen, _all = _infer_modifiers(con, a.situation)
+        have = {m["id"] for m in applied}
+        exclusive = {c for c in categories if c in {"aim", "cover", "target", "posture"}}
+        for m in chosen:
+            if m["modifier"] in have or m["category"] in exclusive:
+                continue
+            inferred.append(m)
+            categories.add(m["category"])
+            parts.append({"source": f"{m['modifier']} (inferred)", "value": m["value"],
+                          "guidance": f"matched '{m['matched_phrase']}'"})
+
+    # ---- what the defender brings, which is the only place live player state belongs
+    defence, defence_skipped = [], []
+
+    def take_defence(modifier_id, why, category):
+        if category in categories:
+            defence_skipped.append({"modifier": modifier_id, "reason":
+                                    f"a {category} modifier was already given for this attack"})
+            return
+        row = one(con, "SELECT * FROM modifiers WHERE id=?", (modifier_id,))
+        if not row:
+            return
+        categories.add(category)
+        entry = {"source": row["id"], "value": row["value"], "guidance": why}
+        defence.append(entry)
+        parts.append(entry)
+
+    cover_source = None
+    if a.defender_cover is not None:
+        want = a.defender_cover.strip().lower()
+        if want in ("none", "-", "open"):
+            cover_source = "stated: in the open"
+        else:
+            ct = one(con, "SELECT * FROM cover_types WHERE id LIKE ? OR name LIKE ?",
+                     (f"%{a.defender_cover}%", f"%{a.defender_cover}%"))
+            if not ct:
+                fail(f"no cover type matching '{a.defender_cover}'",
+                     "list: " + ", ".join(sorted(r["id"] for r in
+                                                 con.execute("SELECT id FROM cover_types"))))
+            if "cover" in categories:
+                defence_skipped.append({"modifier": ct["id"],
+                                        "reason": "a cover modifier was already given"})
+            else:
+                categories.add("cover")
+                entry = {"source": f"{ct['name']} (defender's cover)",
+                         "value": ct["modifier"], "guidance": ct["note"]}
+                defence.append(entry); parts.append(entry)
+                cover_source = f"stated: {ct['id']}"
+    elif at_the_player:
+        st = one(con, "SELECT * FROM cover_state WHERE who='player'")
+        if st:
+            ct = one(con, "SELECT * FROM cover_types WHERE id=?", (st["cover"],))
+            if ct and "cover" not in categories:
+                categories.add("cover")
+                entry = {"source": f"{ct['name']} (cover held, integrity {st['integrity']})",
+                         "value": ct["modifier"], "guidance": ct["note"]}
+                defence.append(entry); parts.append(entry)
+                cover_source = f"live cover_state: {ct['id']}"
+        else:
+            cover_source = "live cover_state: none, the defender is in the open"
+
+    if a.target_unaware:
+        take_defence("target_unaware", "the defender has not seen the attacker", "target")
+    elif at_the_player:
+        hurt = con.execute("SELECT COUNT(*) FROM active_wounds WHERE treated=0").fetchone()[0]
+        if hurt:
+            take_defence("target_wounded", f"{hurt} untreated wound(s) on the defender", "target")
+
+    if a.attackers > 1 or a.defender_allies:
+        _e, _al, gmods, gnotes, gtotal = _group_defence(con, a.attackers, a.defender_allies)
+        if gtotal:
+            parts.append({"source": f"group: {a.attackers} on the defender, "
+                                    f"{a.defender_allies} helping them",
+                          "value": -gtotal,
+                          "guidance": "the defence modifier from `group`, read the other way: "
+                                      "what costs the defender gains the attacker"})
+            defence.append({"source": "group arithmetic", "value": -gtotal,
+                            "components": gmods, "notes": gnotes})
+    if a.focus_fire:
+        rule = one(con, "SELECT * FROM group_rules WHERE id='focus_fire'")
+        # the bonus is stated in the rule's own effect text; read it rather than repeat it
+        match = re.search(r"\+(\d+)", (rule or {}).get("effect", "") if rule else "")
+        if not match:
+            fail("group_rules has no readable focus-fire bonus",
+                 "fix the focus_fire row's effect text, or drop --focus-fire and use --mods")
+        parts.append({"source": f"focus fire ({rule['situation'].lower()})",
+                      "value": int(match.group(1)), "guidance": rule["note"]})
+
+    if "spread forgives" in (wpn["notes"] or ""):
+        neg = sum(p["value"] for p in parts if p["value"] < 0)
+        offset = min(2, abs(neg))
+        if offset:
+            parts.append({"source": "spread pattern forgives aim", "value": offset})
+
+    sub = None
+    if a.zone:
+        sub = one(con, "SELECT * FROM sub_locations WHERE id LIKE ? OR name LIKE ?",
+                  (f"%{a.zone}%", f"%{a.zone}%"))
+        if not sub:
+            fail(f"no sub-location matching '{a.zone}'",
+                 "list: " + ", ".join(r["id"] for r in con.execute("SELECT id FROM sub_locations")))
+        parts.append({"source": f"called shot: {sub['name']}", "value": sub["size_mod"]})
+
+    total_mod = sum(p["value"] for p in parts)
+    die = random.randint(1, 20)
+    total = die + total_mod
+    dc = a.dc if a.dc is not None else 9
+    hit = die == 20 or (die != 1 and total >= dc)
+
+    res = {"ok": True, "committed": False, "persists": False,
+           "attacker": {"id": enemy["id"] if enemy else None,
+                        "name": enemy["name"] if enemy else (a.attacker or "the attacker"),
+                        "hp": enemy["hp"] if enemy else None,
+                        "armour": enemy["armour"] if enemy else None,
+                        "morale": enemy["morale"] if enemy else None,
+                        "tactics": enemy["tactics"] if enemy else None,
+                        "faction": enemy["faction"] if enemy else None},
+           "target": target,
+           "resolved_from": ("the attacker's stated capability and the defender's position. "
+                             "The player's sanity band, wounds and survival penalties are "
+                             "deliberately absent: they are not the attacker's problem."),
+           "weapon": {"id": wpn["id"], "name": wpn["name"], "damage": wpn["damage"],
+                      "damage_type": wpn["damage_type"], "cycle_seconds": wpn["cycle_seconds"],
+                      "reload_seconds": wpn["reload_seconds"], "capacity": wpn["capacity"],
+                      "armour_pierce": wpn["armour_pierce"], "source": weapon_source},
+           "range_band": band_row["band"] if band_row else None,
+           "die": die, "modifier_total": total_mod, "total": total, "dc": dc,
+           "breakdown": parts, "defence": defence,
+           "inferred_from_situation": inferred,
+           "outcome": ("critical" if die == 20 else "fumble" if die == 1
+                       else "hit" if hit else "miss"),
+           "timing": {"cycle_seconds": wpn["cycle_seconds"],
+                      "reload_seconds": wpn["reload_seconds"],
+                      "note": f"they can fire again after {wpn['cycle_seconds']}s"}}
+    if cover_source:
+        res["defender_cover"] = cover_source
+    if defence_skipped:
+        res["defence_not_applied"] = defence_skipped
+    if unknown:
+        res["unknown_modifiers"] = unknown
+        res["hint"] = "see: wa api modifiers"
+    if mismatched:
+        res["mismatched_modifiers"] = mismatched
+    if enemy:
+        res["morale"] = {"value": enemy["morale"],
+                         "band": _level(con, "morale", enemy["morale"]),
+                         "checks_when": "a third of their number lost, or the leader down"}
+
+    if not hit:
+        res["first_person"] = {
+            "perspective": "first_person", "tense": "present",
+            "text": ("The shot goes somewhere that is not me. I hear where it lands before "
+                     "I understand that I am not hit."),
+            "constraints": "A miss causes no wound; do not invent contact or injury."}
+        out(res)
+
+    # ---- the engine decides what was struck, and therefore how bad it is
+    if sub is None:
+        roll = random.randint(1, 100)
+        d = one(con, "SELECT sub_location FROM hit_distribution WHERE aim=? AND ? BETWEEN lo AND hi",
+                (a.aim, roll)) or \
+            one(con, "SELECT sub_location FROM hit_distribution WHERE aim='unaimed' AND ? BETWEEN lo AND hi",
+                (roll,))
+        sub = one(con, "SELECT * FROM sub_locations WHERE id=?", (d["sub_location"],))
+        res["location_roll"] = {"aim": a.aim, "d100": roll}
+    res["hit_location"] = {"id": sub["id"], "name": sub["name"], "parent": sub["parent"],
+                           "structures": sub["structures"],
+                           "armour_typical": sub["armour_typical"], "effect": sub["effect"]}
+
+    if a.attacker_strength is not None:
+        strength_mod, strength_source = a.attacker_strength, "stated with --attacker-strength"
+    else:
+        strength_mod, strength_source = 0, None
+    damage_expr, damage_source = wpn["damage"], f"{wpn['name']} damage"
+    if enemy and not a.weapon and re.search(r"\d+d\d+", enemy["dmg"] or ""):
+        damage_expr = enemy["dmg"]
+        damage_source = f"{enemy['name']}'s own damage line"
+    if re.search(r"\+\s*STR\b", damage_expr or "", re.IGNORECASE) and strength_source is None:
+        fail(f"{damage_expr!r} needs the attacker's strength modifier",
+             "pass --attacker-strength <n>, or name an enemy whose damage line states a number")
+
+    damage_roll = roll_damage(damage_expr, strength_modifier=strength_mod)
+    armour_value, armour_source = _defender_armour(con, stated_armour, sub, at_the_player)
+    trauma = resolve_trauma(damage_type=wpn["damage_type"], parent=sub["parent"],
+                            raw_damage=damage_roll["raw"], armour=armour_value,
+                            armour_pierce=wpn["armour_pierce"], critical=die == 20)
+    res["damage_roll"] = dict(damage_roll, source=damage_source)
+    if strength_source:
+        res["damage_roll"]["strength_modifier"] = {"value": strength_mod, "source": strength_source}
+    res["defender_armour"] = {"value": armour_value, "source": armour_source}
+    res["trauma"] = trauma
+    dt = one(con, "SELECT * FROM damage_types WHERE id=?", (wpn["damage_type"],))
+    if dt:
+        res["damage_effect"] = {"type": dt["name"], "against_soft": dt["against_soft"],
+                                "against_armour": dt["against_armour"],
+                                "wound_bias": dt["wound_bias"],
+                                "net_armour": max(0, armour_value - wpn["armour_pierce"])}
+
+    tx = _violence_texture(con, wpn["damage_type"], sub["parent"])
+    if tx:
+        res["texture"] = {k: tx[k] for k in ("the_moment", "the_sound", "their_body",
+                                             "your_body", "seconds_after")}
+        # The texture table is prose written from the shooter's chair — 'a sound out of
+        # him', 'I feel the impact return through the grip'. Coming the other way the
+        # columns change owner, and handing them over unlabelled would put the attacker's
+        # hands in the player's mouth. Say whose body each one is, and build the player's
+        # own line from material that has no viewpoint in it: what the struck structure
+        # does, and what the wound does immediately.
+        res["texture_perspective"] = {
+            "the_moment": f"the attacker watching {target} — re-voice it, do not quote it",
+            "the_sound": "shared, but the defender hears it from inside the noise",
+            "their_body": f"the defender's body — this is {target}, and this is the column "
+                          "to mine for what the player feels",
+            "your_body": "the attacker's body; the player cannot see it and must not narrate it",
+            "seconds_after": "the scene after, from outside it"}
+    wnd = _wound_for_structure(con, sub, wpn["damage_type"])
+    # What the player's own line is built from: the wound's immediate effect, which is
+    # sensation rather than prognosis. The structure's `effect` and the wound's `untreated`
+    # are prognosis — they belong in `medical_reality`, where the game master reads them,
+    # not in the mouth of someone who has just been shot and does not know yet.
+    if not trauma["penetrated"]:
+        voice = ["The armour takes it. The impact still arrives, through the plate, into me.",
+                 trauma["function"]]
+    else:
+        voice = [wnd["immediate"] if wnd else sub["effect"]]
+        if trauma["dismemberment"]:
+            voice.append(trauma["function"])
+    sentences = []
+    for fragment in voice:
+        fragment = (fragment or "").strip()
+        if not fragment:
+            continue
+        sentences.append(fragment if fragment[-1] in ".!?" else fragment + ".")
+    res["first_person"] = {
+        "perspective": "first_person", "tense": "present",
+        "text": " ".join(sentences),
+        "constraints": ("The player character is the one hit. The resolved location, "
+                        "penetration, function and wound are immutable. Write the sound and "
+                        "the body, not a diagnosis: they do not know which vessel it is. "
+                        "Do not add a second wound or revise the mechanical result. The "
+                        "`texture` block is the shooter's prose — read it for the physical "
+                        "facts, then say them in the voice of the body they happened to.")}
+    res["narrate"] = ("First person, present tense, from inside the body that was hit. "
+                      "Sensation before understanding. Do not name the wound row.")
+
+    if wnd:
+        res["wound"] = dict(wnd)
+        res["medical_reality"] = {
+            "immediate": wnd["immediate"], "functional_effect": trauma["function"],
+            "bleeding_per_round": wnd["blood_rate"] if trauma["penetrated"] else 0,
+            "ongoing": wnd["ongoing"] if trauma["penetrated"] else "observe for blunt trauma",
+            "treatment": wnd["treatment"] if trauma["penetrated"] else "inspect armour and underlying tissue",
+            "untreated": wnd["untreated"] if trauma["penetrated"] else
+                         "bruising or occult injury remains possible"}
+        res["aftermath"] = {
+            "seconds": rows(con, "SELECT subject,detail,sanity_note FROM aftermath WHERE window='seconds'"),
+            "minutes": rows(con, "SELECT subject,detail,sanity_note FROM aftermath WHERE window='minutes'"),
+            "continuity": ("Dismemberment, destroyed function, treatment, witnesses, and blood debt "
+                           "remain true after initiative ends.")}
+        mech = WEAPON_MECHANISM.get((wpn["damage_type"] or "").lower(), "any")
+        if trauma["penetrated"] and at_the_player:
+            res["apply_with"] = (f"wa api wound --location {sub['parent']} --mechanism {mech} "
+                                 f"--wound {wnd['id']} --commit")
+            res["apply_note"] = ("Nothing here is persisted. Run the line above to put this "
+                                 "wound on the player through the ordinary wound path, which "
+                                 "costs hit points, adds bleed, and can kill.")
+        elif trauma["penetrated"]:
+            res["apply_note"] = (f"{target} is not the player character, so there is no sheet to "
+                                 "write this to. Track the NPC's condition in narration or with "
+                                 "`wa api fact`.")
+        else:
+            res["apply_note"] = ("Nothing penetrated. There is no wound to commit; narrate the "
+                                 "impact and the armour.")
+    out(res)
+
+
 # Commands the character themself performs: dice come off their sheet, or their
 # body moves through time and place. A corpse does none of it. `act` and `wound`
 # are gated only when committing, because their previews are legitimate lookups
@@ -2921,6 +3460,7 @@ COMMANDS = {
     "progression": cmd_progression,
     "lookup": cmd_lookup, "schema": cmd_schema,
     "modifiers": cmd_modifiers, "resolve": cmd_resolve, "shoot": cmd_shoot,
+    "incoming": cmd_incoming,
     "weapons": cmd_weapons, "anatomy": cmd_anatomy,
     "situation": cmd_situation, "promote": cmd_promote,
     "vitals": cmd_vitals, "consume": cmd_consume, "sleep": cmd_sleep, "elapse": cmd_elapse,
@@ -2967,6 +3507,8 @@ def main(argv=None):
     c.add_argument("--victim", default=""); c.add_argument("--commit", action="store_true")
     w = sub.add_parser("wound"); w.add_argument("--location", required=True)
     w.add_argument("--mechanism", default="any"); w.add_argument("--commit", action="store_true")
+    w.add_argument("--wound", help="the exact wound row `incoming` or `shoot` already resolved, "
+                                   "so severity is not rolled a second time")
     trt = sub.add_parser("treat"); trt.add_argument("--id", type=int)
     trt.add_argument("--condition", help="treat an active condition instead of a wound")
     trt.add_argument("--note"); trt.add_argument("--commit", action="store_true")
@@ -3006,10 +3548,38 @@ def main(argv=None):
     sh.add_argument("--situation", help="describe the scene; modifiers are inferred")
     sh.add_argument("--support", default="", help="comma-separated related skills bearing on the shot")
     sh.add_argument("--context", help="comma-separated context keys")
+    inc = sub.add_parser("incoming", help="an attack made at the player, or between NPCs")
+    inc.add_argument("--attacker", help="enemy id or name; supplies the attack bonus")
+    inc.add_argument("--attack-bonus", type=int,
+                     help="state the attacker's competence when no enemy row fits")
+    inc.add_argument("--attacker-strength", type=int,
+                     help="only needed when the damage expression carries +STR")
+    inc.add_argument("--weapon", help="defaults to the weapon the enemy's damage line names")
+    inc.add_argument("--target", default="player", help="'player', or an NPC's name")
+    inc.add_argument("--distance", type=float)
+    inc.add_argument("--aim", default="centre_mass")
+    inc.add_argument("--zone", help="called shot at a named structure")
+    inc.add_argument("--dc", type=int)
+    inc.add_argument("--mods", default="")
+    inc.add_argument("--adhoc", action="append", default=[])
+    inc.add_argument("--situation", help="describe the scene; modifiers are inferred")
+    inc.add_argument("--defender-cover", help="cover type id, or 'none'; defaults to the "
+                                              "player's live cover_state")
+    inc.add_argument("--defender-armour", help="armour id, or 'none'; defaults to what the "
+                                               "player is carrying")
+    inc.add_argument("--target-unaware", action="store_true")
+    inc.add_argument("--attackers", type=int, default=1,
+                     help="how many are on the defender, for the group defence modifier")
+    inc.add_argument("--defender-allies", type=int, default=0)
+    inc.add_argument("--focus-fire", action="store_true",
+                     help="second or later attacker on the same target this round")
     wp = sub.add_parser("weapons"); wp.add_argument("--weapon")
     an = sub.add_parser("anatomy"); an.add_argument("--parent")
     si = sub.add_parser("situation"); si.add_argument("text"); si.add_argument("--skill")
     si.add_argument("--context")
+    si.add_argument("--incoming", action="store_true",
+                    help="read the scene as an attack on the player: the player's own "
+                         "sanity band, wounds and survival penalties are excluded")
     pr = sub.add_parser("promote"); pr.add_argument("--threshold", type=int, default=2)
     br = sub.add_parser("brief"); br.add_argument("--place"); br.add_argument("--npc")
     br.add_argument("--about")

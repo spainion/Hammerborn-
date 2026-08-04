@@ -496,6 +496,54 @@ wa api shoot --weapon slug_revolver --distance 6 --zone carotid --mods target_un
   lands. `--zone` names a specific structure for a called shot and applies its size penalty
   — the carotid is −5, the cranium −4, a hand −4. Add `--commit` to record the wound.
 
+- **When they shoot back, call `wa api incoming`.** `shoot`, `attack`, `resolve` and
+  `situation` all resolve from *the player's* sheet — their skill, their sanity band,
+  their bleeding, their thirst. That is right for a shot the player takes and wrong for a
+  shot taken at them. `incoming` is the other direction, and it exists so you never choose
+  the hit location by hand, because choosing the location is choosing the severity, which
+  is deciding whether the player lives.
+
+```bash
+wa api incoming --attacker clan_reaver --distance 40 \
+  --situation "he fires from the rise while I am running for the crates"
+wa api incoming --attacker sky_corsair --distance 1 --target-unaware --zone carotid
+wa api incoming --attacker guild_warden --distance 12 --attackers 4 --defender-allies 1 --focus-fire
+```
+
+  The attacker's competence comes off the `enemies` table — `--attacker clan_reaver` is
+  `+4`, and the enemy's damage line names the weapon it is holding. For someone with no row
+  yet, state it: `--attack-bonus 3`, or add the type with `wa api forge define --table
+  enemies`. The hit location falls out of the same d100 `hit_distribution` roll that
+  `shoot` uses, so the engine decides what was struck and how badly, and you get the same
+  `texture` and `first_person` material to write from. `texture_perspective` tells you
+  which column is now whose body: coming this way, `their_body` is the player's.
+
+  The defence is read from live state. The cover the player is actually behind, the armour
+  they are actually carrying, and their untreated wounds all apply; override any of them
+  with `--defender-cover`, `--defender-armour` or `--target-unaware`, and use
+  `--defender-cover none` for an NPC target. `--attackers N --defender-allies M` applies
+  the same arithmetic `wa api group` reports, read the other way: what costs the defender
+  gains the attacker.
+
+  **`incoming` never writes.** It hands you the exact line to run:
+
+```bash
+wa api wound --location thigh --mechanism gunshot --wound femoral --commit
+```
+
+  `--wound` names the row `incoming` already resolved, so severity is not rolled a second
+  time. Run it, and the wound costs hit points, adds bleed, and can kill through the
+  ordinary path. If the target is an NPC there is no sheet to write to; track them in
+  narration.
+
+  To read an enemy's shot before rolling it, pass `--incoming` to `situation` — the
+  player's sanity band, bleeding, thirst and traits are excluded, because they are the
+  reason the player is in trouble, not the reason the raider can shoot.
+
+```bash
+wa api situation "he fires across the gantry in the ash haze" --incoming
+```
+
 - **Weapons have real timing.** A Guild pistol cycles in 1.0 seconds; a slug-rifle 2.2; a
   harpoon 3.0 with an 8-second recrank. Reloading a revolver by hand is 6 seconds. Narrate
   the gap: it is where the fight actually happens.
@@ -608,6 +656,7 @@ applies consequences consistently.
 | Would this technology exist? | check `materials`, `engineering`, `faction_tech` |
 | How long does this take? | `wa api clock <action>` |
 | Is this wound survivable? | `wa api wound --location <loc>` |
+| An NPC is attacking the player | `wa api incoming --attacker <enemy> --distance <m>` |
 | What is the player carrying? | `wa api state` |
 | Has this come up before? | `wa grow precedents` |
 | Did I break something? | `wa audit` and `wa scan` |
@@ -639,6 +688,7 @@ map cleanly: `state`, `lookup`, `roll`, `skill`, `attack`, `act`, `wound`, `cloc
 ## Do not
 
 - Do not invent hit points, prices, distances, or wound outcomes.
+- Do not choose where an enemy's shot lands. Call `wa api incoming` and roll it.
 - Do not decide how a character feels about killing; ask the conscience engine.
 - Do not add magic, psychic powers, or unexplained materials.
 - Do not retcon a die roll. Correct your own framing errors freely.
