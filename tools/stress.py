@@ -213,6 +213,9 @@ def writer_port(index):
             ("turn", "--action", f"I service coupling {cycle} under load",
              "--skill", learned, "--dc", "14", "--commit"),
             ("elapse", "--hours", "24", "--commit"),
+            # a day of work costs a day of water; thirst is lethal now, and this loop
+            # is testing concurrent writes, not whether a character can go without
+            ("consume", "--water", "--food", "--commit", "--source", "the port's ration line"),
         ):
             payload, code, err = api(*args, db=db)
             calls += 1
@@ -252,8 +255,9 @@ check("every evolved port passes the complete world audit",
 check("every port persisted society motion, progression, and ownership",
       all(result.get("pulses", 0) >= CYCLES and result.get("attempts") == CYCLES + 1
           and result.get("owner") == "hh_quill" for result in port_results), str(port_results))
-check(f"{PORTS * (CYCLES * 3 + 2)} multi-port API calls completed",
-      sum(result.get("calls", 0) for result in port_results) == PORTS * (CYCLES * 3 + 2))
+# four calls per cycle: society, turn, elapse, consume
+check(f"{PORTS * (CYCLES * 4 + 2)} multi-port API calls completed",
+      sum(result.get("calls", 0) for result in port_results) == PORTS * (CYCLES * 4 + 2))
 
 # ---------------------------------------------------------------- 8. no leakage
 print("\n[8] final state check")

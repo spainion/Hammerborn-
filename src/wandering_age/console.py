@@ -342,6 +342,15 @@ USAGE = {
     "repair": (1, "<system>"),
 }
 
+# Console commands the character performs, or that would restore them. Mirrors
+# REQUIRES_A_LIVING_CHARACTER in api.py. `hurt`, `day`, `log`, `rep` and every read-only
+# command stay open, so a death can still be recorded and narrated.
+NEEDS_A_LIVING_CHARACTER = {
+    "heal", "rest", "roll", "check", "skill", "attack", "travel",
+    "encounter", "enemy", "train", "xp", "move",
+}
+
+
 def main():
     a = sys.argv[1:]
     if not a: print(__doc__); return
@@ -350,6 +359,14 @@ def main():
         needed, shape = USAGE[k]
         print(f"usage: wa {k} {shape}")
         print(f"  {k} needs {needed} argument{'s' if needed > 1 else ''}; got {len(a) - 1}.")
+        sys.exit(1)
+    # The JSON API refuses these at zero hit points; the console has to agree, or `wa rest`
+    # and `wa heal` quietly undo a permadeath the rest of the engine has already recorded.
+    if k in NEEDS_A_LIVING_CHARACTER and int(get("hp") or 0) <= 0:
+        print(f"{get('character') or 'the character'} is at zero hit points; '{k}' is refused.")
+        print("  permadeath applies. `wa status` to confirm, `wa api roster` for who has played,")
+        print("  then `wa api origins` and `wa api create --origin <id> --successor --commit`")
+        print("  --fate '...' --epitaph '...' to continue the campaign.")
         sys.exit(1)
     if   k == "status": cmd_status()
     elif k == "look": cmd_look(" ".join(a[1:]))
@@ -389,7 +406,9 @@ def main():
     elif k == "sanity": cmd_sanity(a[1], " ".join(a[2:]))
     elif k == "morality": cmd_morality(a[1], " ".join(a[2:]))
     elif k == "omega":
-        o = int(get("omega")) + int(a[1]); setv("omega", max(0, o)); print(f"{o} Omega")
+        # print what was stored, not what was asked for: this used to report a debt the
+        # database had already clamped away, and every later price came off a phantom number
+        o = max(0, int(get("omega")) + int(a[1])); setv("omega", o); print(f"{o} Omega")
     elif k == "day": cmd_day(a[1] if len(a) > 1 else 1)
     elif k == "move": setv("location", " ".join(a[1:])); print("moved:", get("location")); logit("moved to " + get("location"))
     elif k == "log": logit(" ".join(a[1:])); print("logged")
