@@ -285,6 +285,20 @@ def test_forge_suggests_real_gaps():
             assert key in g, f"gap entry missing '{key}'"
 
 
+def test_forge_argument_errors_keep_the_json_contract():
+    """A bad flag is an error like any other: JSON on stdout, exit 1, nothing on stderr."""
+    env = dict(os.environ)
+    env["PYTHONPATH"] = os.path.join(ROOT, "src") + os.pathsep + env.get("PYTHONPATH", "")
+    for args in (["define", "--table", "cities", "--data", "{}", "--bogus"],
+                 ["not_a_forge_command"]):
+        r = subprocess.run([sys.executable, "-m", "wandering_age.api", "forge", *args],
+                           capture_output=True, text=True, env=env, cwd=ROOT)
+        assert r.returncode == 1, f"forge {args} exited {r.returncode}, not 1"
+        assert not r.stderr, f"forge {args} wrote bare usage text to stderr: {r.stderr!r}"
+        d = json.loads(r.stdout)
+        assert d["ok"] is False and d["error"] and d["hint"]
+
+
 def test_forge_logs_provenance():
     d, _ = _forge("history", "--limit", "5")
     assert "changes" in d
@@ -441,6 +455,43 @@ def test_environment_modifiers_stack():
     d, _ = _api("situation", "at dusk in heavy ash haze")
     env = [m for m in d["inferred_modifiers"] if m["category"] == "environment"]
     assert len(env) >= 2, "light and haze should both apply; they are independent"
+
+
+def test_situation_declares_when_the_skill_was_only_assumed():
+    """A social scene read as gunplay carries ranged penalties; say so, do not hide it."""
+    social, _ = _api("situation", "Vell will not meet my eye and the whole hold is listening")
+    assert social.get("skill_assumed") is True, "an assumed skill was not declared as one"
+    assert social.get("assumption") and social["skill"] == "gunplay"
+    stated, _ = _api("situation", "the same room, but I am talking", "--skill", "negotiate")
+    assert stated.get("skill_assumed") is False and "assumption" not in stated
+
+
+def test_situation_suggests_a_command_that_reproduces_its_own_reading():
+    """apply_with must not truncate the description it was given: the command it prints
+    has to yield the same modifier total as the reading that printed it."""
+    scene = ("I am working on the choke valve with no proper tools while the deck pitches "
+             "and I must navigate the boiler pipework by memory in the dark")
+    reading, _ = _api("situation", scene, "--skill", "engineering")
+    assert scene in reading["apply_with"], "the suggested command truncated the scene"
+    args = __import__("shlex").split(reading["apply_with"])[2:]   # drop 'wa api'
+    faithful, code = _api(*args)
+    assert code == 0 and faithful["modifier_total"] == sum(p["value"] for p in faithful["breakdown"])
+    truncated, _ = _api("resolve", "--skill", "engineering", "--situation", scene[:60],
+                        "--mods", ",".join(m["modifier"] for m in reading["inferred_modifiers"]))
+    assert faithful["modifier_total"] != truncated["modifier_total"], \
+        "this scene no longer distinguishes a full description from a clipped one"
+
+
+def test_named_modifiers_must_suit_the_kind_of_check():
+    """applies_to is a claim about meaning: a ranged cover bonus is not a social modifier."""
+    d, code = _api("resolve", "--skill", "negotiate", "--mods", "cover_heavy")
+    assert code == 0
+    assert not any("cover_heavy" in p["source"] for p in d["breakdown"]), \
+        "a ranged cover modifier was applied to a social check"
+    assert [m["id"] for m in d["mismatched_modifiers"]] == ["cover_heavy"]
+    assert d["mismatched_modifiers"][0]["applies_to"] == "ranged"
+    ok, _ = _api("resolve", "--skill", "negotiate", "--mods", "target_unaware")
+    assert "mismatched_modifiers" not in ok, "'any' modifiers must still apply"
 
 
 def test_identity_effects_reach_the_roll():
@@ -955,6 +1006,14 @@ def test_generated_people_have_a_want_and_a_secret():
         assert d["tell"]
 
 
+def test_person_refuses_an_unknown_culture_with_the_right_exit_code():
+    """'wa api city' names the faction, so 'technocrats' is what a GM will type."""
+    d, code = _api("person", "--culture", "technocrats")
+    assert code == 1, "a refusal that exits 0 lies to every caller that checks the code"
+    assert d["ok"] is False
+    assert "technocrat_born" in d["hint"] and "did you mean" in d["hint"]
+
+
 def test_name_pools_cover_every_culture_with_a_voice():
     con = connect(readonly=True)
     voiced = {r[0] for r in con.execute("SELECT scope_id FROM voices WHERE scope='culture'")}
@@ -1321,6 +1380,66 @@ def test_living_society_covers_ownership_families_politics_and_new_city_types():
     assert {"caravan", "raft", "cable"} <= families
     assert con.execute("SELECT COUNT(*) FROM cities WHERE family IN ('caravan','raft','cable')").fetchone()[0] == 3
     con.close()
+
+
+def test_discover_matches_a_place_however_its_name_is_typed():
+    """'The Throat' and 'the_throat' are one place; a GM should not have to guess which."""
+    with tempfile.TemporaryDirectory() as tmp:
+        db = os.path.join(tmp, "discover_names.db")
+        shutil.copy(os.path.join(ROOT, "db", "wandering_age.db"), db)
+        env = dict(os.environ, WANDERING_AGE_DB=db)
+
+        def api(*args):
+            proc = subprocess.run([sys.executable, os.path.join(ROOT, "wa"), "api", *args],
+                                  cwd=ROOT, env=env, capture_output=True, text=True)
+            return proc.returncode, json.loads(proc.stdout)
+
+        for typed in ("The Throat", "the throat", "the_throat"):
+            code, d = api("discover", "--place", typed, "--update", "--commit")
+            assert code == 0 and d["place"] == "the_throat", f"'{typed}' did not resolve"
+        code, missing = api("discover", "--place", "a place that is not there")
+        assert code == 1 and "the_throat" in missing["hint"], \
+            "the refusal must name places that do exist"
+
+
+def test_discover_previews_and_never_silently_overwrites():
+    with tempfile.TemporaryDirectory() as tmp:
+        db = os.path.join(tmp, "discover.db")
+        shutil.copy(os.path.join(ROOT, "db", "wandering_age.db"), db)
+        env = dict(os.environ, WANDERING_AGE_DB=db)
+
+        def api(*args):
+            proc = subprocess.run([sys.executable, os.path.join(ROOT, "wa"), "api", *args],
+                                  cwd=ROOT, env=env, capture_output=True, text=True)
+            return proc.returncode, json.loads(proc.stdout)
+
+        def stored(place):
+            con = __import__("sqlite3").connect(db)
+            row = con.execute("SELECT day_found,how,notes FROM discoveries WHERE place=?",
+                              (place,)).fetchone()
+            con.close()
+            return row
+
+        code, preview = api("discover", "--place", "sorrow_dunes", "--how", "walked in")
+        assert code == 0 and preview["committed"] is False
+        assert stored("sorrow_dunes") is None, "discover wrote without --commit"
+
+        code, done = api("discover", "--place", "sorrow_dunes", "--how", "walked in",
+                         "--note", "The dunes sing at night.", "--commit")
+        assert code == 0 and done["committed"] is True
+        assert stored("sorrow_dunes") == (done["entry"]["day_found"], "walked in",
+                                          "The dunes sing at night.")
+
+        code, refused = api("discover", "--place", "sorrow_dunes", "--how", "arrived again",
+                            "--commit")
+        assert code == 1 and "--update" in refused["hint"], "a discovery was silently rewritten"
+        assert stored("sorrow_dunes")[1] == "walked in"
+
+        code, revised = api("discover", "--place", "sorrow_dunes", "--how", "arrived again",
+                            "--update", "--commit")
+        assert code == 0 and stored("sorrow_dunes")[1] == "arrived again"
+        assert stored("sorrow_dunes")[2] == "The dunes sing at night.", \
+            "revising how a place was found blanked what was known about it"
 
 
 def test_society_evolves_during_real_elapsed_time_and_npcs_develop():
