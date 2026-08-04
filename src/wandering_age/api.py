@@ -341,11 +341,16 @@ def cmd_roll(con, a):
     # attribute check is the same body under the same conditions and must agree.
     # skill_id is None because the sanity band's penalty is specifically to ranged work.
     auto = _automatic_mods(con, None)
-    mod = modifier(attr["score"]) + sum(p["value"] for p in auto)
+    breakdown = [{"source": f"{attr['attr']} {attr['score']}", "value": modifier(attr["score"])}]
+    breakdown += [{"source": p["source"], "value": p["value"]} for p in auto]
+    mod = sum(p["value"] for p in breakdown)
     die = random.randint(1, 20)
     total = die + mod
     res = {
         "ok": True, "attribute": attr["attr"], "score": attr["score"], "modifier": mod,
+        # the same two keys every other rolling command uses: the parts, and the number
+        # that added to the die gives the total. Nothing here has to be inferred.
+        "modifier_total": mod, "breakdown": breakdown,
         "automatic_penalties": auto, "die": die, "total": total,
     }
     if a.dc is not None:
@@ -371,11 +376,18 @@ def cmd_skill(con, a):
     # points better here than through `resolve`. One implementation, one answer.
     penalties = _automatic_mods(con, sk["id"])
     pen = sum(p["value"] for p in penalties)
+    breakdown = [{"source": f"{sk['attr']} {attr['score']}", "value": modifier(attr["score"])},
+                 {"source": f"{sk['id']} rank", "value": sk["rank"]}]
+    breakdown += [{"source": p["source"], "value": p["value"]} for p in penalties]
     die = random.randint(1, 20)
     total = die + mod + pen
     res = {
         "ok": True, "skill": sk["id"], "attribute": sk["attr"], "rank": sk["rank"],
-        "modifier": mod, "penalties": penalties,
+        # `modifier` is attribute and rank alone, which is not what was added to the die;
+        # `modifier_total` is, and the breakdown shows every part of it. Reading `modifier`
+        # beside `die` used to give a total the engine never rolled.
+        "modifier": mod, "modifier_total": mod + pen, "breakdown": breakdown,
+        "penalties": penalties,
         # same list under the name every other rolling command uses, so a caller does not
         # have to know which key this particular command chose
         "automatic_penalties": penalties, "die": die, "total": total,
@@ -409,12 +421,18 @@ def cmd_attack(con, a):
     sb = band(con, "sanity", int(save_get(con, "sanity", 50)))["name"]
     auto = _automatic_mods(con, a.skill)
     sanity_penalty = sum(p["value"] for p in auto)
+    breakdown = [{"source": f"{sk['attr']} {attr['score']}", "value": modifier(attr["score"])},
+                 {"source": f"{a.skill} rank", "value": sk["rank"]}]
+    breakdown += [{"source": p["source"], "value": p["value"]} for p in auto]
     die = random.randint(1, 20)
     total = die + mod + sanity_penalty
     hit = die == 20 or (die != 1 and total >= z["dc"])
     res = {
         "ok": True, "zone": z["zone"], "region": z["region"], "dc": z["dc"],
-        "die": die, "modifier": mod, "sanity_penalty": sanity_penalty,
+        # `modifier` is skill and attribute; `modifier_total` is what the die was actually
+        # added to, so the printed arithmetic works without knowing which keys to sum
+        "die": die, "modifier": mod, "modifier_total": mod + sanity_penalty,
+        "breakdown": breakdown, "sanity_penalty": sanity_penalty,
         "automatic_penalties": auto, "sanity_band": sb, "total": total,
         "outcome": "critical" if die == 20 else "fumble" if die == 1 else ("hit" if hit else "miss"),
     }
@@ -1891,6 +1909,26 @@ def cmd_map(con, a):
 
 # ----------------------------------------------------------------- cover, travel, discovery
 
+_HITS_PER_LOSS = {"a": 1, "one": 1, "two": 2, "three": 3, "four": 4, "five": 5}
+
+
+def _cover_rate(degrades):
+    """How many hits a cover absorbs before it loses one point of integrity.
+
+    The `degrades` column is the rule, and it is not the same for every cover: a crate
+    loses a point to every hit, plate to every second, a bulkhead to every third. The
+    engine used to subtract one per hit regardless, so a bulkhead failed after eight
+    rounds instead of twenty-four and the table's own sentence was a lie.
+    """
+    m = re.search(r"per\s+(\w+)\s+hits?", (degrades or ""), re.I)
+    if not m:
+        return 1
+    word = m.group(1).lower()
+    if word.isdigit():
+        return max(1, int(word))
+    return _HITS_PER_LOSS.get(word, 1)
+
+
 def cmd_cover(con, a):
     """Cover is a position: taken, held, degraded, and lost."""
     if a.hit is not None and a.hit <= 0:
@@ -1904,24 +1942,36 @@ def cmd_cover(con, a):
         con.execute("INSERT OR REPLACE INTO cover_state VALUES('player',?,?,?,?)",
                     (ct["id"], ct["name"], ct["integrity"], a.note or ""))
         save_set(con, "cover", ct["id"])
+        save_set(con, "cover_hits", "0")
         con.commit()
     if a.leave:
         con.execute("DELETE FROM cover_state WHERE who='player'")
         save_set(con, "cover", "none")
+        save_set(con, "cover_hits", "0")
         con.commit()
     if a.hit is not None:
         st = one(con, "SELECT * FROM cover_state WHERE who='player'")
         if not st:
             fail("no cover currently held", "take cover first: wa api cover --take partial_iron")
         ct = one(con, "SELECT * FROM cover_types WHERE id=?", (st["cover"],))
-        left = max(0, st["integrity"] - a.hit)
+        rate = _cover_rate(ct["degrades"])
+        taken = int(save_get(con, "cover_hits", 0) or 0)
+        # --hit counts hits, not points: how many of them a point of integrity is worth
+        # is the cover's business, and the table already says.
+        lost = ((taken + a.hit) // rate) - (taken // rate)
+        taken += a.hit
+        left = max(0, st["integrity"] - lost)
         con.execute("UPDATE cover_state SET integrity=? WHERE who='player'", (left,))
+        save_set(con, "cover_hits", str(taken))
         if left == 0:
             con.execute("DELETE FROM cover_state WHERE who='player'")
             save_set(con, "cover", "none")
+            save_set(con, "cover_hits", "0")
         con.commit()
         out({"ok": True, "cover": ct["name"], "integrity_before": st["integrity"],
              "integrity_now": left, "degrades": ct["degrades"],
+             "hits_taken": taken, "hits_per_integrity": rate,
+             "hits_until_next_loss": 0 if left == 0 else rate - (taken % rate),
              "failed": left == 0,
              "note": "the cover is gone; you are in the open" if left == 0 else ct["note"]})
     st = one(con, "SELECT * FROM cover_state WHERE who='player'")
@@ -1930,9 +1980,13 @@ def cmd_cover(con, a):
              "available": rows(con, "SELECT id,name,modifier,stops,integrity FROM cover_types"),
              "note": "in the open"})
     ct = one(con, "SELECT * FROM cover_types WHERE id=?", (st["cover"],))
+    rate = _cover_rate(ct["degrades"])
+    taken = int(save_get(con, "cover_hits", 0) or 0)
     out({"ok": True, "cover": ct["name"], "type": ct["id"], "modifier": ct["modifier"],
          "stops": ct["stops"], "integrity": st["integrity"], "of": ct["integrity"],
-         "degrades": ct["degrades"], "note": ct["note"]})
+         "degrades": ct["degrades"], "hits_taken": taken, "hits_per_integrity": rate,
+         "hits_it_will_still_absorb": st["integrity"] * rate - (taken % rate),
+         "note": ct["note"]})
 
 
 def cmd_travel(con, a):
@@ -3475,6 +3529,7 @@ def cmd_shoot(con, a):
             wnd = one(con, "SELECT * FROM wounds WHERE id=?", (candidates[0],))
         if wnd:
             res["wound"] = dict(wnd)
+            res["cause"] = _cause_block(wnd, wpn["damage_type"], sub)
             res["medical_reality"] = {
                 "immediate": wnd["immediate"], "functional_effect": trauma["function"],
                 "bleeding_per_round": wnd["blood_rate"] if trauma["penetrated"] else 0,
@@ -3559,6 +3614,26 @@ def _violence_texture(con, damage_type: str, parent: str):
         if tx:
             return tx
     return None
+
+
+def _cause_block(wnd, damage_type, sub):
+    """What the weapon delivered against what the wound row describes.
+
+    The wound row is the anatomy; the weapon is the cause. Where the tables hold no row
+    for this mechanism at this structure the injury is still right and the row's own
+    `mechanism` is not what happened — saying so is cheaper than letting a game master
+    narrate a bullet hole made by an aether-lance.
+    """
+    wanted = WEAPON_MECHANISM.get((damage_type or "").lower())
+    delivers = wanted or (damage_type or "unknown")
+    block = {"weapon_delivers": delivers, "wound_row_describes": wnd["mechanism"],
+             "exact": bool(wanted) and wnd["mechanism"] in (wanted, "any")}
+    if not block["exact"]:
+        block["note"] = (
+            f"No {delivers} wound is defined for the {sub['name'].lower()}. The anatomical "
+            f"result stands; the cause does not. Narrate a {delivers} injury, and define the "
+            f"row with wa api forge define --table wounds if it recurs.")
+    return block
 
 
 def _wound_for_structure(con, sub, damage_type):
@@ -3993,6 +4068,7 @@ def cmd_incoming(con, a):
 
     if wnd:
         res["wound"] = dict(wnd)
+        res["cause"] = _cause_block(wnd, wpn["damage_type"], sub)
         res["medical_reality"] = {
             "immediate": wnd["immediate"], "functional_effect": trauma["function"],
             "bleeding_per_round": wnd["blood_rate"] if trauma["penetrated"] else 0,

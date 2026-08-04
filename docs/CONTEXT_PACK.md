@@ -155,10 +155,13 @@ resolved weight. **Always call `wa api act` rather than judging this yourself.**
 | femoral | catastrophic | 6 | Tourniquet, DC 12 - the one wound a layman can actually save | Death in 2-5 minutes |
 | liver_tear | critical | 5 | DC 17 surgery | Death in 3d6 rounds |
 | pelvis_shatter | catastrophic | 5 | Binder and DC 16; surgery beyond most | Death in 5-15 minutes |
+| skull_cleave | fatal | 4 | Nothing anyone in the Ashlands can do | Death within the hour |
+| lung_stab | critical | 4 | Seal it and needle the chest; DC 16 | Death in 2d6 rounds |
 | chest_pen | critical | 4 | DC 16 seal the wound, needle the chest | Death in 2d6 rounds |
 | brachial | critical | 4 | Tourniquet DC 11 | Death in 4-8 minutes |
 | skull_pen | fatal | 2 | None available anywhere in the world | Death, minutes |
 | gut_shot | critical | 2 | DC 15 surgery within a day | Sepsis, death in 2-4 days. Ashlands makes it worse |
+| throat_crush | critical | 1 | DC 16 to open an airway below the crush | Suffocation |
 
 | Blood loss | Shock state | Effect |
 |---|---|---|

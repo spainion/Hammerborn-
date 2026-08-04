@@ -44,6 +44,7 @@ The Wandering Age - unified command line.
   wa gaps                       domain coverage: can each area actually be played?
   wa smoke                      exercise every command with valid and hostile input
   wa stress                     writes, concurrency, rebuild and migration checks
+  wa accuracy                   does every number the engine reports add up?
   wa verify                     run every step of .github/workflows/ci.yml locally
   wa save                       write the canonical SQL dump
   wa api <cmd> [--json args]    machine interface: JSON in, JSON out (for LLMs and tools)
@@ -83,6 +84,7 @@ ROUTES = {
     "invariants": (os.path.join(TOOLS, "invariants.py"), None),
     "stress": (os.path.join(TOOLS, "stress.py"), None),
     "verify": (os.path.join(TOOLS, "verify.py"), None),
+    "accuracy": (os.path.join(TOOLS, "accuracy.py"), None),
     "book": (os.path.join(PKG, "encyclopedia.py"), None),
 }
 

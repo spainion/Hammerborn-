@@ -1939,6 +1939,7 @@ INSERT INTO "save" VALUES('blood_loss','0');
 INSERT INTO "save" VALUES('hours_awake','29.0');
 INSERT INTO "save" VALUES('thirst_hours','26.0');
 INSERT INTO "save" VALUES('hunger_hours','34.0');
+INSERT INTO "save" VALUES('day_hours','12.0');
 INSERT INTO "save" VALUES('cover','none');
 INSERT INTO "save" VALUES('journey','');
 CREATE TABLE scene_log(
@@ -2036,20 +2037,20 @@ INSERT INTO "stress_responses" VALUES('hyperstartle','later','For some days afte
 CREATE TABLE sub_locations(
   id TEXT PRIMARY KEY, parent TEXT, name TEXT, structures TEXT, size_mod INTEGER,
   armour_typical INTEGER, effect TEXT, wound_hint TEXT);
-INSERT INTO "sub_locations" VALUES('cranium','skull','Cranium','frontal and parietal bone, brain',-4,1,'Penetration is immediately fatal; a glance concusses','skull_pen / skull_blunt');
-INSERT INTO "sub_locations" VALUES('temple_sub','skull','Temple','thin bone, middle meningeal artery',-5,0,'The thinnest bone in the skull. Bleeds inside where nobody can reach it','skull_blunt');
+INSERT INTO "sub_locations" VALUES('cranium','skull','Cranium','frontal and parietal bone, brain',-4,1,'Penetration is immediately fatal; a glance concusses','skull_pen / skull_cleave / skull_blunt');
+INSERT INTO "sub_locations" VALUES('temple_sub','skull','Temple','thin bone, middle meningeal artery',-5,0,'The thinnest bone in the skull. Bleeds inside where nobody can reach it','skull_pen / skull_cleave / skull_blunt');
 INSERT INTO "sub_locations" VALUES('orbit','face','Eye socket','globe, optic nerve, orbital floor',-5,0,'Blinds that side permanently. The socket also lets a point into the brain','eye_loss');
-INSERT INTO "sub_locations" VALUES('mandible','face','Jaw','mandible, teeth, tongue',-3,0,'Speech and eating end. Airway threatened by swelling','skull_blunt');
-INSERT INTO "sub_locations" VALUES('carotid','throat','Side of the neck','carotid artery, jugular',-5,0,'Fastest bleed in the body. Two to three minutes, and pressure barely helps','throat_cut');
-INSERT INTO "sub_locations" VALUES('trachea','throat','Windpipe','trachea, cricoid cartilage',-4,0,'Suffocation with an intact body. A rebreather cannot help','throat_shot');
+INSERT INTO "sub_locations" VALUES('mandible','face','Jaw','mandible, teeth, tongue',-3,0,'Speech and eating end. Airway threatened by swelling','jaw_shatter / skull_blunt');
+INSERT INTO "sub_locations" VALUES('carotid','throat','Side of the neck','carotid artery, jugular',-5,0,'Fastest bleed in the body. Two to three minutes, and pressure barely helps','throat_cut / throat_shot / throat_crush');
+INSERT INTO "sub_locations" VALUES('trachea','throat','Windpipe','trachea, cricoid cartilage',-4,0,'Suffocation with an intact body. A rebreather cannot help','throat_shot / throat_cut / throat_crush');
 INSERT INTO "sub_locations" VALUES('cervical_spine','throat','Back of the neck','cervical vertebrae, cord',-5,1,'Instant and complete paralysis, or death','spine_hit');
-INSERT INTO "sub_locations" VALUES('heart_sub','chest','Centre chest','heart, great vessels, sternum',-2,2,'Consciousness for a few seconds at most','heart_pen');
-INSERT INTO "sub_locations" VALUES('lung_left','chest','Left lung field','lung, ribs, pleura',-1,2,'Collapse on that side; drowning slowly in your own chest','chest_pen');
-INSERT INTO "sub_locations" VALUES('lung_right','chest','Right lung field','lung, ribs, liver dome',-1,2,'As the left, and the liver is closer than people think','chest_pen');
-INSERT INTO "sub_locations" VALUES('floating_ribs','chest','Lower ribs','floating ribs, diaphragm',-1,1,'Breathing becomes a decision you make each time','rib_break');
-INSERT INTO "sub_locations" VALUES('liver_sub','abdomen','Right upper abdomen','liver, gallbladder',-2,1,'Enormous blood supply. Shock arrives fast and quietly','liver_tear');
-INSERT INTO "sub_locations" VALUES('gut_sub','abdomen','Central abdomen','small bowel, mesentery',-1,1,'Survivable for days, then sepsis. The Ashlands guarantee it','gut_shot');
-INSERT INTO "sub_locations" VALUES('kidney','abdomen','Flank','kidney, renal artery',-3,1,'Deep pain and a bleed nobody sees until they are grey','gut_slash');
+INSERT INTO "sub_locations" VALUES('heart_sub','chest','Centre chest','heart, great vessels, sternum',-2,2,'Consciousness for a few seconds at most','heart_pen / lung_stab');
+INSERT INTO "sub_locations" VALUES('lung_left','chest','Left lung field','lung, ribs, pleura',-1,2,'Collapse on that side; drowning slowly in your own chest','chest_pen / lung_stab / rib_break');
+INSERT INTO "sub_locations" VALUES('lung_right','chest','Right lung field','lung, ribs, liver dome',-1,2,'As the left, and the liver is closer than people think','chest_pen / lung_stab / rib_break');
+INSERT INTO "sub_locations" VALUES('floating_ribs','chest','Lower ribs','floating ribs, diaphragm',-1,1,'Breathing becomes a decision you make each time','rib_break / chest_pen / lung_stab');
+INSERT INTO "sub_locations" VALUES('liver_sub','abdomen','Right upper abdomen','liver, gallbladder',-2,1,'Enormous blood supply. Shock arrives fast and quietly','liver_tear / gut_shot / gut_rupture');
+INSERT INTO "sub_locations" VALUES('gut_sub','abdomen','Central abdomen','small bowel, mesentery',-1,1,'Survivable for days, then sepsis. The Ashlands guarantee it','gut_shot / gut_slash / gut_rupture');
+INSERT INTO "sub_locations" VALUES('kidney','abdomen','Flank','kidney, renal artery',-3,1,'Deep pain and a bleed nobody sees until they are grey','gut_slash / gut_shot / gut_rupture');
 INSERT INTO "sub_locations" VALUES('iliac','pelvis','Groin','iliac artery, femoral head',-3,0,'No tourniquet reaches it. Packing is the only chance','pelvis_shatter');
 INSERT INTO "sub_locations" VALUES('lumbar_spine','spine','Lower back','lumbar vertebrae, cord',-3,1,'Legs stop working. In the ash that is usually the end','spine_hit');
 INSERT INTO "sub_locations" VALUES('shoulder_joint','upper_arm','Shoulder','humeral head, rotator cuff',-2,1,'The arm hangs. It will never be right again','brachial');
@@ -2057,7 +2058,7 @@ INSERT INTO "sub_locations" VALUES('brachial_sub','upper_arm','Inner upper arm',
 INSERT INTO "sub_locations" VALUES('forearm','hand','Forearm','radius, ulna, flexor tendons',-2,0,'Grip fails even if the hand is untouched','hand_mangled');
 INSERT INTO "sub_locations" VALUES('hand_sub','hand','Hand','metacarpals, tendons',-4,0,'An engineer''s career, ended in a second','hand_mangled');
 INSERT INTO "sub_locations" VALUES('femoral_sub','thigh','Inner thigh','femoral artery, femur',-2,0,'Two to five minutes. A tourniquet at DC 12 saves it','femoral');
-INSERT INTO "sub_locations" VALUES('femur_sub','thigh','Outer thigh','femur shaft',-1,0,'The strongest bone in the body. Breaking it means they are not walking out','femur_break');
+INSERT INTO "sub_locations" VALUES('femur_sub','thigh','Outer thigh','femur shaft',-1,0,'The strongest bone in the body. Breaking it means they are not walking out','femur_break / femoral');
 INSERT INTO "sub_locations" VALUES('patella','knee','Kneecap','patella, joint capsule',-4,0,'The joint folds. Permanent without a deep-hold surgeon','knee_destroyed');
 INSERT INTO "sub_locations" VALUES('tibia','shin','Shin','tibia, anterior compartment',-2,0,'Bone directly under skin. Breaks come through','shin_break');
 INSERT INTO "sub_locations" VALUES('ankle_foot','foot','Ankle and foot','tarsals, achilles',-4,0,'Every step becomes a decision','foot_crush');
@@ -2396,7 +2397,12 @@ INSERT INTO "wounds" VALUES('throat_cut','throat','blade','catastrophic',8,'Spee
 INSERT INTO "wounds" VALUES('throat_shot','throat','gunshot','catastrophic',7,'Airway and carotid','7 HP/round','DC 17 immediate pressure','Death in 1d3+1 rounds');
 INSERT INTO "wounds" VALUES('skull_pen','skull','gunshot','fatal',2,'Immediate collapse','unconscious','None available anywhere in the world','Death, minutes');
 INSERT INTO "wounds" VALUES('skull_blunt','skull','blunt','severe',0,'Concussion, possible bleed','-4 all actions','Rest; DC 14 medicine to detect a bleed','1 in 3 chance of dying in sleep');
+INSERT INTO "wounds" VALUES('skull_cleave','skull','blade','fatal',4,'The blow goes in and does not come out','unconscious; the breathing is wrong','Nothing anyone in the Ashlands can do','Death within the hour');
+INSERT INTO "wounds" VALUES('jaw_shatter','face','any','severe',3,'Cannot speak; the mouth will not close','cannot speak or eat solid food; airway at risk from swelling','Wire or bind the jaw; DC 14. Keep the airway clear','Airway closes, or starvation over weeks');
 INSERT INTO "wounds" VALUES('eye_loss','face','any','severe',1,'Blinded that side, shock','-4 ranged permanently','Cauterise; DC 13','Infection likely');
+INSERT INTO "wounds" VALUES('lung_stab','chest','blade','critical',4,'A wet sound with every breath','4 HP/round; the lung is filling','Seal it and needle the chest; DC 16','Death in 2d6 rounds');
+INSERT INTO "wounds" VALUES('gut_rupture','abdomen','blunt','severe',2,'Winded, then a hardness that will not soften','2 HP/round bleeding inside where nobody can see it','Nothing a layman can do; DC 17 to even find it','Sepsis in 2 days, or bled out before that');
+INSERT INTO "wounds" VALUES('throat_crush','throat','blunt','critical',1,'No sound comes out; the airway is closing','suffocating over 2d6 rounds','DC 16 to open an airway below the crush','Suffocation');
 INSERT INTO "wounds" VALUES('chest_pen','chest','gunshot','critical',4,'Lung collapse, cannot draw breath','4 HP/round, suffocating','DC 16 seal the wound, needle the chest','Death in 2d6 rounds');
 INSERT INTO "wounds" VALUES('heart_pen','chest','any','fatal',10,'Immediate','unconscious in 1 round','None','Death');
 INSERT INTO "wounds" VALUES('rib_break','chest','blunt','moderate',0,'Grating agony on breath','-2 physical; -4 if you run','Bind; 6 weeks','Punctured lung on a 1 in 6');
@@ -2411,8 +2417,8 @@ INSERT INTO "wounds" VALUES('spine_hit','spine','any','crippling',2,'Legs simply
 INSERT INTO "wounds" VALUES('gut_slash','abdomen','blade','severe',3,'Holding yourself together','3 HP/round','DC 14 pack and suture','Sepsis in 2 days');
 INSERT INTO "wounds" VALUES('burn_deep','chest','fire/aether','severe',1,'Shock, fluid loss','-2 all; fluid loss','Clean water and dressing DC 13','Infection near-certain in ash');
 INSERT INTO "wounds" VALUES('pelvis_shatter','pelvis','any','catastrophic',5,'Cannot stand; the pelvis is a blood sponge','5 HP/round','Binder and DC 16; surgery beyond most','Death in 5-15 minutes');
-INSERT INTO "wounds" VALUES('shin_break','shin','blunt','moderate',1,'Bone through the boot','cannot run','Splint DC 12; 8 weeks','Infection near-certain in ash');
-INSERT INTO "wounds" VALUES('foot_crush','foot','blunt','moderate',1,'Every step is a decision','-2 all movement','Bind and stay off it','Rot if you keep walking on it');
+INSERT INTO "wounds" VALUES('shin_break','shin','any','moderate',1,'Bone through the boot','cannot run','Splint DC 12; 8 weeks','Infection near-certain in ash');
+INSERT INTO "wounds" VALUES('foot_crush','foot','any','moderate',1,'Every step is a decision','-2 all movement','Bind and stay off it','Rot if you keep walking on it');
 CREATE UNIQUE INDEX effects_unique ON effects(source_type,source_id,applies_to,IFNULL(context,''));
 CREATE UNIQUE INDEX hit_distribution_key ON hit_distribution(aim, lo);
 CREATE INDEX idx_action_history_skill_day

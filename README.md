@@ -244,6 +244,7 @@ so a newly invented act is immediately weighed against every culture's teaching.
 ```bash
 python3 wa verify               # every step of .github/workflows/ci.yml, run locally
 python3 wa invariants           # property-based: ~1700 randomized calls against 14 invariants
+python3 wa accuracy             # does every number the engine reports add up? ~600 checks
 python3 wa playtest             # 10 full scenarios played end to end
 python3 wa gaps                 # can each domain actually be played?
 python3 wa smoke                # ~300 command paths, valid and hostile
@@ -285,6 +286,17 @@ The audit checks orphan references in every direction, band and table coverage f
 and overlaps, logical consistency, and narrative sanity. The scanner sweeps every text
 field for fifteen patterns of supernatural language and flags contradictions such as a
 catastrophic wound that barely bleeds or a violent act no culture has a position on.
+
+`wa accuracy` asks a different question from either: does the engine's arithmetic agree
+with the engine's own claims? A world where a club inflicts gunshot wounds still audits
+clean, because every row points at a row that exists. Accuracy compares each response
+against what it said one line earlier, never against a number written into the checker —
+that a roll's breakdown sums to the modifier it reports, that the wound belongs to the
+structure struck and to the weapon that struck it, that damage lies inside the dice, that
+a resolved act is the product of the factors printed beside it, that `elapse` charges what
+it says it charged, that the survival penalty is the worst track and not their sum, and
+that cover fails on the hit its own degrade rule predicts. A failure there means a game
+master reading the response would be told something untrue.
 
 ---
 

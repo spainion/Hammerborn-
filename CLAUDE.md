@@ -507,8 +507,11 @@ found is a fact about the campaign's history.
 
 A journey is resolved a day at a time, not in one roll. Failing navigation without a chart
 means the lost condition: each further day has an even chance of adding another, while
-filters and water burn regardless. Cover has integrity — a crate lasts two hits, a
-bulkhead eight, and when it fails you are simply in the open.
+filters and water burn regardless. Cover has integrity and its own rate of losing it: a
+crate gives up a point to every hit and is gone after two, plate loses one per two hits,
+a bulkhead one per three and takes twenty-four rounds to fail. `--hit` counts hits, not
+points; the response reports `hits_per_integrity` and `hits_until_next_loss`, and when it
+fails you are simply in the open.
 
 ## Time, survival and the body
 
@@ -591,6 +594,15 @@ wa api shoot --weapon slug_revolver --distance 6 --zone carotid --mods target_un
   — the carotid is −5, the cranium −4, a hand −4. `--commit` records the shot as practice
   at the weapon's skill; the hit describes the target, so use `wound --commit` separately
   when it is the player who was struck.
+
+- **The wound is the anatomy; the weapon is the cause.** Every hit returns a `cause` block
+  saying what the weapon delivered, what the wound row describes, and whether they are the
+  same thing. They usually are: a slug to the jaw shatters it, an axe to the cranium
+  cleaves it, a cudgel to the throat crushes it, and each of those is its own row. Where
+  the tables hold no row for that mechanism at that structure — the aether-lance has one
+  burn wound in the whole world — `exact` is false and the note tells you to narrate the
+  burn rather than the bullet hole, and to define the row if it recurs. Never narrate the
+  row's `mechanism` without reading `cause` first.
 
 - **A natural 20 is not just a hit.** `shoot` returns `critical_effect`: the weapon's
   maximum damage rather than its roll — the Insane band's "max damage" is the only

@@ -338,6 +338,16 @@ def test_modifier_library_is_populated_and_guided():
 
 
 def test_resolve_itemises_every_modifier():
+    # an ad hoc ruling is counted whether or not the call commits, which is the point of
+    # `promote` and the reason this one has to be made on a copy
+    db, api, tmp = _isolated("itemised")
+    try:
+        _resolve_itemises_every_modifier(api)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _resolve_itemises_every_modifier(_api):
     d, _ = _api("resolve", "--skill", "engineering", "--dc", "14",
                 "--mods", "improvised_tools,no_light", "--adhoc", "-2:test")
     assert d["ok"]
@@ -599,10 +609,15 @@ def test_every_resolution_route_trains_the_skill_it_exercises():
         assert code == 0 and shot["progression"]["committed"], shot.get("progression")
         con = __import__("sqlite3").connect(db)
         row = con.execute("SELECT attempts,xp FROM skill_experience WHERE skill='negotiate'").fetchone()
+        rank = con.execute("SELECT rank FROM skill_ranks WHERE skill='negotiate'").fetchone()[0]
         gun = con.execute("SELECT attempts FROM skill_experience WHERE skill='gunplay'").fetchone()[0]
         after = con.execute("SELECT COUNT(*) FROM action_history").fetchone()[0]
         con.close()
-        assert row[0] == 3 and row[1] > 0, f"committed resolves left negotiate at {row}"
+        # experience is spent on the rank it buys, so three attempts that happen to total
+        # exactly the threshold leave a residual of zero and a rank of one. Asserting on
+        # the residual alone failed on that draw and called working advancement a bug.
+        assert row[0] == 3, f"committed resolves left negotiate at {row}"
+        assert row[1] > 0 or rank > 0, f"three committed resolves bought nothing: {row}, rank {rank}"
         assert gun >= 1, "a committed shot did not train gunplay"
         assert after == before + 4, "committed resolutions are missing from action_history"
     finally:
@@ -818,21 +833,18 @@ def test_survival_clocks_impose_real_penalties():
 
 
 def test_time_passing_advances_needs():
-    before, _ = _api("vitals")
-    hp_before, _ = _api("state")
-    _api("elapse", "--hours", "6", "--commit")
-    after, _ = _api("vitals")
-    assert after["thirst"]["hours"] > before["thirst"]["hours"]
-    assert after["fatigue"]["hours_awake"] > before["fatigue"]["hours_awake"]
-    con = connect()
-    # the elapsed hours cost blood as well as water; put the campaign back as it was
-    for k, v in (("hp", hp_before["vitals"]["hp"]),
-                 ("hours_awake", before["fatigue"]["hours_awake"]),
-                 ("thirst_hours", before["thirst"]["hours"]),
-                 ("hunger_hours", before["hunger"]["hours"])):
-        con.execute("UPDATE save SET value=? WHERE key=?", (str(v), k))
-    con.commit()
-    con.close()
+    # This used to commit six hours onto the shipped campaign and then restore four save
+    # keys by hand, which missed `day_hours`, the calendar and every condition elapse can
+    # progress. A test that plays must play on a copy.
+    db, api, tmp = _isolated("elapsing")
+    try:
+        before, _ = api("vitals")
+        api("elapse", "--hours", "6", "--commit")
+        after, _ = api("vitals")
+        assert after["thirst"]["hours"] > before["thirst"]["hours"]
+        assert after["fatigue"]["hours_awake"] > before["fatigue"]["hours_awake"]
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
 
 
 def test_sleep_quality_reflects_circumstance():
@@ -3047,9 +3059,150 @@ def test_a_failed_treatment_still_costs_and_still_reports_the_track():
             raise AssertionError("the roll never failed; the retry cost went untested")
 
 
+def test_every_rolling_command_prints_arithmetic_that_works():
+    """`skill` and `attack` reported a `modifier` that was not what the die was added to.
+
+    A game master reading `die 14, modifier +3` was told the roll came to 17 when the
+    engine had used 10, because the sanity band and the survival penalties were listed
+    somewhere else and never folded in. Every rolling command now answers to the same
+    two keys, and both of them add up.
+    """
+    for call in (("resolve", "--skill", "gunplay", "--dc", "11"),
+                 ("skill", "--skill", "gunplay", "--dc", "11"),
+                 ("attack", "--zone", "throat", "--skill", "gunplay"),
+                 ("roll", "--attr", "perception", "--dc", "11"),
+                 ("shoot", "--weapon", "slug_revolver", "--distance", "8")):
+        d, code = _api(*call)
+        assert code == 0 and d["ok"], d
+        assert "modifier_total" in d and "breakdown" in d, f"{call[0]} lacks the common keys"
+        parts = sum(p["value"] for p in d["breakdown"])
+        assert parts == d["modifier_total"], f"{call[0]}: {d['breakdown']} != {d['modifier_total']}"
+        assert d["total"] == d["die"] + d["modifier_total"], \
+            f"{call[0]}: {d['die']} + {d['modifier_total']} != {d['total']}"
+
+
+def test_cover_degrades_at_the_rate_its_own_row_states():
+    """A bulkhead says 'one integrity per three hits' and used to fail after eight.
+
+    The engine subtracted a point per hit for every cover in the table, so the sentence
+    the game master reads and the number the engine keeps disagreed by a factor of three.
+    """
+    with _Scratch() as s:
+        taken, code = s.api("cover", "--take", "heavy_iron")
+        assert code == 0 and taken["hits_per_integrity"] == 3, taken
+        promised = taken["hits_it_will_still_absorb"]
+        assert promised == taken["integrity"] * 3, taken
+        last, hits = taken["integrity"], 0
+        while hits < promised + 2:
+            d, code = s.api("cover", "--hit", "1")
+            assert code == 0, d
+            hits += 1
+            assert d["integrity_now"] <= last, d
+            last = d["integrity_now"]
+            if d["failed"]:
+                break
+        assert hits == promised, f"promised {promised} hits, failed after {hits}"
+
+        # a crate loses a point to every hit, and must not inherit the bulkhead's rate
+        crate, _ = s.api("cover", "--take", "wood_crate")
+        assert crate["hits_per_integrity"] == 1, crate
+        first, _ = s.api("cover", "--hit", "1")
+        assert first["integrity_now"] == crate["integrity"] - 1, first
+
+
+def test_a_shot_names_its_own_cause_and_finds_a_wound_that_matches_it():
+    """The wound row is the anatomy; the weapon is the cause, and they used to disagree.
+
+    A slug through the jaw came back as `skull_blunt` — a concussion, no bleed — because
+    the jaw offered nothing else. Where the tables now hold a wound for the mechanism the
+    engine must find it; where they do not, it must say so rather than let the game master
+    narrate a bullet hole made by an aether-lance.
+    """
+    modelled = {"gunshot", "blade", "blunt"}
+    seen = set()
+    for weapon, mechanism in (("slug_rifle", "gunshot"), ("cudgel", "blunt"),
+                              ("salvage_blade", "blade"), ("aether_lance", "fire/aether")):
+        for _ in range(30):
+            d, code = _api("shoot", "--weapon", weapon, "--distance", "1")
+            assert code == 0, d
+            if not d.get("wound"):
+                continue
+            cause = d["cause"]
+            assert cause["weapon_delivers"] == mechanism, cause
+            assert cause["exact"] == (d["wound"]["mechanism"] in (mechanism, "any")), cause
+            if mechanism in modelled:
+                assert cause["exact"], \
+                    f"{weapon} at {d['hit_location']['id']} gave {d['wound']['id']} " \
+                    f"({d['wound']['mechanism']})"
+            elif not cause["exact"]:
+                assert "note" in cause, cause
+            seen.add(mechanism)
+    assert seen == {"gunshot", "blunt", "blade", "fire/aether"}, seen
+
+
+def test_every_structure_a_shot_can_find_answers_every_weapon_in_the_world():
+    """The wound library must reach every structure the hit table can land on.
+
+    Nine structures had a single hint whose mechanism no firearm could match, so a third
+    of the anatomy answered gunfire with knife and club wounds.
+    """
+    con = __import__("sqlite3").connect(os.path.join(ROOT, "db", "wandering_age.db"))
+    con.row_factory = __import__("sqlite3").Row
+    subs = {r["id"]: dict(r) for r in con.execute("SELECT * FROM sub_locations")}
+    wounds = {r["id"]: dict(r) for r in con.execute("SELECT * FROM wounds")}
+    mechanisms = {"ballistic": "gunshot", "blunt": "blunt", "cutting": "blade",
+                  "cleaving": "blade", "impaling": "blade", "hooking": "blade"}
+    armed = {mechanisms[r["damage_type"]] for r in con.execute("SELECT damage_type FROM weapons")
+             if r["damage_type"] in mechanisms}
+    reachable = {r[0] for r in con.execute("SELECT DISTINCT sub_location FROM hit_distribution")}
+    con.close()
+    for sub_id in sorted(reachable):
+        hints = [h.strip() for h in (subs[sub_id]["wound_hint"] or "").split("/") if h.strip()]
+        unknown = [h for h in hints if h not in wounds]
+        assert not unknown, f"{sub_id} hints at wounds that do not exist: {unknown}"
+        offered = {wounds[h]["mechanism"] for h in hints}
+        if "any" in offered:
+            continue
+        missing = sorted(armed - offered)
+        assert not missing, f"{sub_id} offers nothing for {missing}; hints {hints}"
+
+
+def test_a_fresh_build_reproduces_the_committed_campaign_state():
+    """The dump is the version-controlled truth, so a build from it must be the database.
+
+    `day_hours` existed in the shipped database and in no INSERT, so `build.py --from-dump`
+    produced a world six hours away from the one the repository claimed to ship, and the
+    committed context pack flipped between the two depending on which had been run last.
+    """
+    import re
+    con = __import__("sqlite3").connect(os.path.join(ROOT, "db", "wandering_age.db"))
+    live = dict(con.execute("SELECT key, value FROM save"))
+    con.close()
+    dump_text = open(os.path.join(ROOT, "db", "wandering_age.sql"), encoding="utf-8").read()
+    dumped = {k.strip("'"): v.strip("'") for k, v in
+              re.findall(r'INSERT INTO "save" VALUES\((.*?),(.*?)\);', dump_text)}
+    missing = sorted(set(live) - set(dumped))
+    assert not missing, f"the database carries save state no INSERT restores: {missing}"
+    differing = {k: (dumped[k], live[k]) for k in live if live[k] != dumped[k]}
+    assert not differing, f"the dump and the database disagree: {differing}"
+
+
+def _campaign_state():
+    """Every save key of the shipped campaign, so a test that plays on it is caught."""
+    con = connect()
+    try:
+        return dict(con.execute("SELECT key, value FROM save"))
+    finally:
+        con.close()
+
+
 if __name__ == "__main__":
     fns = [(n, f) for n, f in sorted(globals().items()) if n.startswith("test_")]
     failed = 0
+    # One test used to commit six hours onto the shipped campaign and restore four keys
+    # by hand. Running the suite must not age the character; naming the test that does is
+    # the only way that stays true.
+    campaign = _campaign_state()
     for name, fn in fns:
         try:
             fn()
@@ -3057,5 +3210,11 @@ if __name__ == "__main__":
         except AssertionError as ex:
             print(f"  FAIL  {name}: {ex}")
             failed += 1
+        after = _campaign_state()
+        moved = {k: (campaign.get(k), v) for k, v in after.items() if campaign.get(k) != v}
+        if moved:
+            print(f"  FAIL  {name}: played on the shipped campaign instead of a copy: {moved}")
+            failed += 1
+            campaign = after
     print(f"\n{len(fns) - failed}/{len(fns)} passed")
     sys.exit(1 if failed else 0)
