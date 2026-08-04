@@ -656,12 +656,15 @@ def test_survival_clocks_impose_real_penalties():
 
 def test_time_passing_advances_needs():
     before, _ = _api("vitals")
+    hp_before, _ = _api("state")
     _api("elapse", "--hours", "6", "--commit")
     after, _ = _api("vitals")
     assert after["thirst"]["hours"] > before["thirst"]["hours"]
     assert after["fatigue"]["hours_awake"] > before["fatigue"]["hours_awake"]
     con = connect()
-    for k, v in (("hours_awake", before["fatigue"]["hours_awake"]),
+    # the elapsed hours cost blood as well as water; put the campaign back as it was
+    for k, v in (("hp", hp_before["vitals"]["hp"]),
+                 ("hours_awake", before["fatigue"]["hours_awake"]),
                  ("thirst_hours", before["thirst"]["hours"]),
                  ("hunger_hours", before["hunger"]["hours"])):
         con.execute("UPDATE save SET value=? WHERE key=?", (str(v), k))
@@ -1372,6 +1375,153 @@ def test_property_transfer_refuses_an_owner_the_world_does_not_contain():
     con = __import__("sqlite3").connect(os.path.join(ROOT, "db", "wandering_age.db"))
     assert con.execute("SELECT owner_id FROM properties WHERE id='prop_silt_stall9'").fetchone()[0] == "mara_quill"
     con.close()
+
+
+# ------------------------------------------------------------------ body and first aid
+#
+# Everything below writes, so it runs against a throwaway copy of the campaign.
+
+class _Scratch:
+    """A disposable copy of the campaign, driven through the JSON API."""
+
+    def __enter__(self):
+        self.dir = tempfile.mkdtemp(prefix="wa_body_")
+        self.db = os.path.join(self.dir, "scratch.db")
+        shutil.copy(os.path.join(ROOT, "db", "wandering_age.db"), self.db)
+        return self
+
+    def __exit__(self, *exc):
+        shutil.rmtree(self.dir, ignore_errors=True)
+        return False
+
+    def api(self, *args):
+        env = dict(os.environ, WANDERING_AGE_DB=self.db,
+                   PYTHONPATH=os.path.join(ROOT, "src") + os.pathsep + os.environ.get("PYTHONPATH", ""))
+        r = subprocess.run([sys.executable, "-m", "wandering_age.api", *args],
+                           capture_output=True, text=True, env=env, cwd=ROOT)
+        return json.loads(r.stdout), r.returncode
+
+    def sql(self, statement, params=()):
+        con = __import__("sqlite3").connect(self.db)
+        rows = con.execute(statement, params).fetchall()
+        con.commit()
+        con.close()
+        return rows
+
+    def save(self, key):
+        return self.sql("SELECT value FROM save WHERE key=?", (key,))[0][0]
+
+
+def test_committed_wound_costs_hit_points():
+    """A wound the game master commits must price itself; the GM may not guess the number."""
+    with _Scratch() as s:
+        before = int(s.save("hp"))
+        d, code = s.api("wound", "--location", "abdomen", "--mechanism", "gunshot", "--commit")
+        assert code == 0 and d["ok"]
+        damage = d["damage"]["damage"]
+        assert damage > 0, "a committed wound cost nothing"
+        assert damage >= d["wound"]["blood_rate"], "damage ignores the wound's own bleed rate"
+        assert int(s.save("hp")) == before - damage, "hit points did not follow the reported damage"
+
+
+def test_a_wound_the_tables_call_fatal_takes_the_whole_body():
+    with _Scratch() as s:
+        d, _ = s.api("wound", "--location", "skull", "--mechanism", "gunshot", "--commit")
+        assert d["wound"]["severity"] == "fatal" and d["damage"]["unsurvivable"]
+        assert int(s.save("hp")) == 0, "a fatal wound left the character standing"
+
+
+def test_wound_mechanism_is_validated_like_location():
+    with _Scratch() as s:
+        bad, code = s.api("wound", "--location", "chest", "--mechanism", "banana")
+        assert code == 1 and bad["ok"] is False
+        assert "valid" in bad["hint"] and "gunshot" in bad["hint"]
+        assert not s.sql("SELECT id FROM active_wounds"), "a refused mechanism still wounded someone"
+
+
+def test_a_blunt_blow_cannot_roll_a_fatal_penetrating_wound():
+    """mechanism='any' is a fallback for a gap, not a second roll that escalates severity."""
+    with _Scratch() as s:
+        for _ in range(15):
+            d, code = s.api("wound", "--location", "chest", "--mechanism", "blunt")
+            assert code == 0 and d["wound"]["mechanism"] == "blunt", d["wound"]
+        gap, _ = s.api("wound", "--location", "thigh", "--mechanism", "gunshot")
+        assert gap["wound"]["id"] == "femoral", "the fallback row is no longer reachable"
+
+
+def test_treat_can_clear_an_active_condition():
+    """bleeding, infection and sepsis must be curable by some command, or they are forever."""
+    with _Scratch() as s:
+        s.sql("UPDATE attributes SET score=40 WHERE attr='intelligence'")
+        assert s.sql("SELECT condition FROM active_conditions") == [("bleeding",)]
+        treated = None
+        for _ in range(30):
+            treated, code = s.api("treat", "--condition", "bleeding", "--commit")
+            assert code == 0, treated
+            if treated["committed"]:
+                break
+        assert treated and treated["committed"], "a skilled medic could not bind a bleed"
+        assert treated["dc"] == 11, "the DC did not come from the condition's own cure text"
+        assert not s.sql("SELECT condition FROM active_conditions"), "the condition survived treatment"
+
+
+def test_treat_refuses_a_wound_the_table_says_cannot_be_treated():
+    with _Scratch() as s:
+        s.sql("DELETE FROM active_conditions")
+        s.sql("INSERT INTO active_wounds(wound,location,day_taken) VALUES('heart_pen','chest',1)")
+        wound_id = s.sql("SELECT id FROM active_wounds")[0][0]
+        named, code = s.api("treat", "--id", str(wound_id), "--commit")
+        assert code == 1 and named["ok"] is False and "heart_pen" in named["error"]
+        auto, code = s.api("treat", "--commit")
+        assert code == 1 and "heart_pen" in auto["hint"]
+        assert s.sql("SELECT treated FROM active_wounds")[0][0] == 0, "an untreatable wound was treated"
+
+
+def test_failed_treatment_costs_the_patient_something():
+    with _Scratch() as s:
+        s.sql("DELETE FROM active_conditions")
+        s.sql("UPDATE attributes SET score=1 WHERE attr='intelligence'")
+        hit, _ = s.api("wound", "--location", "abdomen", "--mechanism", "gunshot", "--commit")
+        rate = hit["wound"]["blood_rate"]
+        failures = 0
+        for _ in range(20):
+            blood = int(s.save("blood_loss"))
+            attempt, code = s.api("treat", "--commit")
+            assert code == 0
+            if attempt["committed"]:
+                s.sql("UPDATE active_wounds SET treated=0")  # a lucky 20; keep rolling
+                continue
+            failures += 1
+            assert int(s.save("blood_loss")) == blood + rate, "failed first aid was free"
+            if failures >= 3:
+                break
+        assert failures >= 3, "the roll never failed; the retry cost went untested"
+
+
+def test_conditions_cost_hit_points_when_time_passes():
+    with _Scratch() as s:
+        s.sql("UPDATE save SET value='40' WHERE key='hp'")
+        before = int(s.save("hp"))
+        d, code = s.api("elapse", "--hours", "24", "--commit")
+        assert code == 0
+        charged = [e for e in d["events"] if e.get("condition") == "bleeding" and "hp_lost" in e]
+        assert charged, "an active bleed cost nothing over a full day"
+        assert charged[0]["hp_lost"] > 0 and "1 per scene" in charged[0]["per"]
+        assert int(s.save("hp")) == before - charged[0]["hp_lost"]
+
+
+def test_sepsis_charges_a_worsening_price_each_day():
+    with _Scratch() as s:
+        s.sql("DELETE FROM active_conditions")
+        s.sql("UPDATE save SET value='90' WHERE key='hp'")
+        day = int(s.save("day"))
+        s.sql("INSERT INTO active_conditions VALUES('sepsis',?,'test')", (day,))
+        charges = []
+        for _ in range(3):
+            d, _ = s.api("elapse", "--hours", "24", "--commit")
+            charges += [e["hp_lost"] for e in d["events"] if e.get("condition") == "sepsis"]
+        assert len(charges) == 3, f"sepsis was not charged every day: {charges}"
+        assert charges[2] > charges[0], f"'cumulative per day' did not worsen: {charges}"
 
 
 if __name__ == "__main__":

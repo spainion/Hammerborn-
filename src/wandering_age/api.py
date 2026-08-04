@@ -357,63 +357,217 @@ def cmd_act(con, a):
     out(res)
 
 
+def _severity_ladder(con):
+    """The order the wounds table itself puts its severities in.
+
+    Ranking each severity by the worst bleed any wound of that class carries yields the
+    ladder the data already believes in - moderate, crippling, severe, critical,
+    catastrophic, fatal - so nothing here is a number of mine.
+    """
+    return [r["severity"] for r in con.execute(
+        "SELECT severity FROM wounds GROUP BY severity ORDER BY MAX(blood_rate),severity")]
+
+
+def _wound_hp_cost(con, wound):
+    """What a wound costs in hit points, read out of the tables rather than invented.
+
+    The immediate cost is the greater of the wound's own blood_rate - the blood it takes
+    in its first round - and its rank on the severity ladder above, so a broken rib that
+    does not bleed still costs something and a femoral costs what it pours. blood_rate
+    then keeps taking more through `elapse`. A severity the healing table calls death
+    both untended and treated takes the whole body, because that is what the table says
+    such a wound does.
+    """
+    ladder = _severity_ladder(con)
+    rank = ladder.index(wound["severity"]) + 1 if wound["severity"] in ladder else 1
+    damage = max(int(wound["blood_rate"] or 0), rank)
+    heal = one(con, "SELECT untended_days,treated_days FROM healing WHERE severity=?",
+               (wound["severity"],))
+    unsurvivable = bool(heal) and all("death" in (heal[k] or "").lower()
+                                      for k in ("untended_days", "treated_days"))
+    hp = int(save_get(con, "hp", 0) or 0)
+    if unsurvivable:
+        damage = max(damage, hp)
+    return {"damage": damage, "severity": wound["severity"], "severity_rank": rank,
+            "severity_ranks": len(ladder), "blood_rate": wound["blood_rate"],
+            "unsurvivable": unsurvivable,
+            "basis": ("severity rank on the wounds table's own ladder, or the wound's "
+                      "blood_rate, whichever is greater; a severity the healing table "
+                      "calls death untended and treated takes the whole body")}
+
+
 def cmd_wound(con, a):
     an = one(con, "SELECT * FROM anatomy WHERE location LIKE ?", (f"%{a.location}%",))
     if not an:
         fail(f"unknown location '{a.location}'",
              "valid: " + ", ".join(r["location"] for r in con.execute("SELECT location FROM anatomy")))
-    cands = rows(con,
-                 "SELECT * FROM wounds WHERE location=? AND (mechanism LIKE ? OR mechanism='any')",
-                 (an["location"], f"%{a.mechanism}%"))
+    # A mechanism is validated exactly as a location is: an unrecognised one is refused
+    # with the valid values rather than quietly falling through to whatever else matches.
+    known = [r["mechanism"] for r in con.execute(
+        "SELECT DISTINCT mechanism FROM wounds WHERE mechanism<>'any' ORDER BY mechanism")]
+    asked = (a.mechanism or "any").strip().lower()
+    # 'any' is what the caller passes when the fiction names no mechanism, and it is the
+    # table's own fallback marker; anything else must name a mechanism the table knows.
+    mechanism = "any"
+    if asked != "any":
+        hits = ([m for m in known if m.lower() == asked]
+                or [m for m in known if asked in m.lower()])
+        if len(hits) != 1:
+            fail(f"unknown mechanism '{a.mechanism}'" if not hits
+                 else f"ambiguous mechanism '{a.mechanism}'",
+                 "valid: " + ", ".join(hits or known))
+        mechanism = hits[0]
+    cands = rows(con, "SELECT * FROM wounds WHERE location=? AND mechanism=?",
+                 (an["location"], mechanism))
+    generic = mechanism == "any"
+    if not cands and not generic:
+        # mechanism='any' is the table's fallback for a location with no entry for this
+        # mechanism, not a second roll that can turn a blunt blow into a fatal one.
+        cands = rows(con, "SELECT * FROM wounds WHERE location=? AND mechanism='any'",
+                     (an["location"],))
+        generic = True
     if not cands:
         valid = [r["mechanism"] for r in con.execute(
             "SELECT DISTINCT mechanism FROM wounds WHERE location=? ORDER BY mechanism", (an["location"],)
         )]
         fail(f"no {a.mechanism!r} wound for {an['location']}", "valid mechanisms: " + ", ".join(valid))
     w = random.choice(cands)
-    res = {"ok": True, "anatomy": an, "wound": w, "committed": bool(a.commit)}
+    cost = _wound_hp_cost(con, w)
+    hp = int(save_get(con, "hp", 0) or 0)
+    res = {"ok": True, "anatomy": an, "mechanism": mechanism,
+           "wound_row": "any" if generic else mechanism,
+           "wound": w, "damage": cost,
+           "hp": {"before": hp, "damage": cost["damage"], "after": max(0, hp - cost["damage"])},
+           "committed": bool(a.commit)}
     if a.commit:
         con.execute("INSERT INTO active_wounds(wound,location,day_taken) VALUES(?,?,?)",
                     (w["id"], an["location"], int(save_get(con, "day", 1))))
         bl = int(save_get(con, "blood_loss", 0) or 0) + w["blood_rate"]
         save_set(con, "blood_loss", bl)
+        save_set(con, "hp", max(0, hp - cost["damage"]))
+        con.execute("INSERT INTO log(day,entry) VALUES(?,?)",
+                    (int(save_get(con, "day", 1)),
+                     f"{w['id']} at {an['location']} ({mechanism}) cost {cost['damage']} hp"))
         con.commit()
         res["blood_loss"] = bl
         res["shock"] = one(con, "SELECT * FROM shock_states WHERE ? BETWEEN lo AND hi", (bl,))
+        res["dead"] = max(0, hp - cost["damage"]) <= 0
     out(res)
 
 
+def _stated_dc(text):
+    """Every treatment and every cure states its own DC; there is no fallback for one."""
+    match = re.search(r"\bDC\s*(\d+)\b", text or "", re.IGNORECASE)
+    return int(match.group(1)) if match else None
+
+
+def _shock_penalty(con):
+    """The penalty the character's current blood loss already imposes, from shock_states."""
+    state = one(con, "SELECT name,effect FROM shock_states WHERE ? BETWEEN lo AND hi",
+                (int(save_get(con, "blood_loss", 0) or 0),))
+    match = re.search(r"-(\d+)", (state or {}).get("effect", "") or "")
+    return (state or {}).get("name"), (-int(match.group(1)) if match else 0)
+
+
 def cmd_treat(con, a):
-    """Attempt real first aid on an active wound; successful treatment stops bleeding."""
+    """Attempt real first aid on an active wound or condition, at the DC the table states.
+
+    Two things this refuses to do: invent a difficulty for something the tables say cannot
+    be treated, and let a failed attempt be free. A failure costs the patient another
+    round of what you were trying to stop, which raises blood loss and shock, so the next
+    attempt is harder than the last.
+    """
+    wanted = getattr(a, "condition", None)
     select = ("SELECT aw.id active_id,aw.wound,aw.location,aw.day_taken,aw.treated,aw.note,"
               "w.severity,w.blood_rate,w.treatment,w.untreated FROM active_wounds aw "
               "JOIN wounds w ON w.id=aw.wound ")
-    if a.id is not None:
+    treatable = "AND TRIM(LOWER(COALESCE(w.treatment,''))) NOT IN ('none','') "
+    active = cond = None
+    if wanted:
+        cond = one(con, "SELECT c.*,ac.day_applied FROM active_conditions ac "
+                        "JOIN conditions c ON c.id=ac.condition WHERE ac.condition LIKE ?",
+                   (f"%{wanted}%",))
+        if not cond:
+            live = [r["condition"] for r in con.execute("SELECT condition FROM active_conditions")]
+            fail(f"'{wanted}' is not an active condition",
+                 "active: " + (", ".join(live) if live else "none"))
+    elif a.id is not None:
         active = one(con, select + "WHERE aw.id=? AND aw.treated=0", (a.id,))
+        if not active:
+            fail(f"no untreated wound with id {a.id}", "use 'wa api state' to list active wounds")
     else:
-        active = one(con, select + "WHERE aw.treated=0 ORDER BY w.blood_rate DESC,aw.id LIMIT 1")
-    if not active:
-        fail("no matching untreated wound", "use 'wa api state' to list active wounds")
-    match = re.search(r"\bDC\s*(\d+)\b", active["treatment"] or "", re.IGNORECASE)
-    dc = int(match.group(1)) if match else 11
+        active = one(con, select + "WHERE aw.treated=0 " + treatable +
+                     "ORDER BY w.blood_rate DESC,aw.id LIMIT 1")
+        if not active:
+            # first aid falls to the conditions when no wound can be helped, which is how
+            # bleeding, infection and sepsis are cleared at all
+            cond = one(con, "SELECT c.*,ac.day_applied FROM active_conditions ac "
+                            "JOIN conditions c ON c.id=ac.condition "
+                            "WHERE c.cure LIKE '%DC%' ORDER BY ac.day_applied,c.id LIMIT 1")
+    if not active and not cond:
+        beyond = rows(con, select + "WHERE aw.treated=0")
+        fail("no matching untreated wound or condition",
+             ("beyond treatment: " + ", ".join(f"{r['wound']} ({r['treatment']})" for r in beyond))
+             if beyond else "use 'wa api state' to list active wounds and conditions")
+
+    subject = active or cond
+    source = (active["treatment"] if active else cond["cure"]) or ""
+    dc = _stated_dc(source)
+    if dc is None:
+        # heart_pen's treatment is "None"; a DC here would be a number the table refuses
+        # to give, and a good roll would then undo a wound the table calls fatal.
+        fail(f"{subject['wound'] if active else cond['id']} states no treatment check",
+             (f"the table gives: {source or 'nothing'}" +
+              (f"; untreated: {active['untreated']}" if active else "")))
+
     sk = one(con, "SELECT s.attr,COALESCE(k.rank,0) rank FROM skills s "
                   "LEFT JOIN skill_ranks k ON k.skill=s.id WHERE s.id='medicine'")
     attr = one(con, "SELECT score FROM attributes WHERE attr=?", (sk["attr"],))
-    mod = modifier(attr["score"]) + sk["rank"]
+    shock_name, shock_mod = _shock_penalty(con)
+    mod = modifier(attr["score"]) + sk["rank"] + shock_mod
     die = random.randint(1, 20)
     total = die + mod
     success = die == 20 or (die != 1 and total >= dc)
-    result = {"ok": True, "active_wound_id": active["active_id"], "wound": active["wound"],
-              "location": active["location"], "treatment": active["treatment"],
-              "die": die, "modifier": mod, "total": total, "dc": dc,
+    day = int(save_get(con, "day", 1))
+    result = {"ok": True, "die": die, "modifier": mod, "total": total, "dc": dc,
+              "shock": {"state": shock_name, "modifier": shock_mod},
               "outcome": "critical" if die == 20 else "fumble" if die == 1 else
                          "success" if success else "failure",
               "committed": bool(a.commit and success)}
+    if active:
+        result.update({"active_wound_id": active["active_id"], "wound": active["wound"],
+                       "location": active["location"], "treatment": active["treatment"]})
+    else:
+        result.update({"condition": cond["id"], "cure": cond["cure"], "effect": cond["effect"]})
+
     if a.commit and success:
-        con.execute("UPDATE active_wounds SET treated=1,note=? WHERE id=?",
-                    (a.note or "stabilised with medicine", active["active_id"]))
-        con.execute("INSERT INTO log(day,entry) VALUES(?,?)",
-                    (int(save_get(con, "day", 1)), f"treated {active['wound']} at {active['location']}"))
+        if active:
+            con.execute("UPDATE active_wounds SET treated=1,note=? WHERE id=?",
+                        (a.note or "stabilised with medicine", active["active_id"]))
+            con.execute("INSERT INTO log(day,entry) VALUES(?,?)",
+                        (day, f"treated {active['wound']} at {active['location']}"))
+        else:
+            con.execute("DELETE FROM active_conditions WHERE condition=?", (cond["id"],))
+            con.execute("INSERT INTO log(day,entry) VALUES(?,?)",
+                        (day, f"treated {cond['id']} ({cond['cure']})"))
+        con.commit()
+    elif a.commit:
+        # a failed attempt is not free: the wound bleeds another round under your hands,
+        # or the condition takes the toll its own effect text states
+        cost = {"blood_loss": 0, "hp": 0}
+        if active:
+            bl = int(save_get(con, "blood_loss", 0) or 0) + int(active["blood_rate"] or 0)
+            save_set(con, "blood_loss", bl)
+            cost["blood_loss"] = int(active["blood_rate"] or 0)
+            result["blood_loss"] = bl
+        else:
+            rate = _condition_hp_rate(cond)
+            if rate:
+                hp = int(save_get(con, "hp", 0) or 0)
+                save_set(con, "hp", max(0, hp - rate["amount"]))
+                cost["hp"] = rate["amount"]
+                result["hp"] = {"before": hp, "after": max(0, hp - rate["amount"])}
+        result["cost_of_failure"] = cost
         con.commit()
     out(result)
 
@@ -820,6 +974,27 @@ def _advance_society(con, start_day: int, end_day: int) -> list[dict]:
     return pulses
 
 
+SCENE_HOURS = 4  # the cadence the untreated-bleeding tick below already prices a scene at
+
+
+def _condition_hp_rate(condition):
+    """Read a condition's hit-point cost per unit of time out of its own effect text.
+
+    Conditions state their own price - "Lose 1 HP per scene", "-1 HP per day", "-2
+    cumulative per day" - so the number is taken from the table rather than written here,
+    the way _survival_penalties reads penalties out of level effects. Dice expressions and
+    per-round rates belong to combat tempo, not to elapsed time, and are left alone.
+    """
+    text = (condition or {}).get("effect", "") or ""
+    match = re.search(r"(?<![d\d])(\d+)\s*(?:HP|(cumulative))\s*per\s*(scene|hour|day)", text, re.I)
+    if not match:
+        return None
+    unit = match.group(3).lower()
+    return {"amount": int(match.group(1)), "unit": unit,
+            "hours": {"scene": SCENE_HOURS, "hour": 1, "day": 24}[unit],
+            "cumulative": bool(match.group(2)), "effect": text}
+
+
 def cmd_elapse(con, a):
     """Pass time. Clocks tick, needs rise, wounds worsen. The engine's honest bookkeeping."""
     if not math.isfinite(a.hours) or a.hours <= 0:
@@ -846,6 +1021,23 @@ def cmd_elapse(con, a):
                     "society_events": []}
         day = advanced["day"]
         society_events = []
+    # what the active conditions cost the body over these hours, charged before they
+    # progress into something else, at the rate each condition's own effect text states
+    for r in rows(con, "SELECT condition,day_applied FROM active_conditions ORDER BY condition"):
+        cond = one(con, "SELECT * FROM conditions WHERE id=?", (r["condition"],))
+        rate = _condition_hp_rate(cond)
+        ticks = int(hours // rate["hours"]) if rate else 0
+        if not ticks:
+            continue
+        endured = max(0, int((current_day - int(r["day_applied"] or current_day)) * 24 // rate["hours"]))
+        # "-2 cumulative per day" means the second day costs twice what the first did
+        loss = (rate["amount"] * sum(range(endured + 1, endured + ticks + 1)) if rate["cumulative"]
+                else rate["amount"] * ticks)
+        events.append({"condition": r["condition"], "hp_lost": loss, "rate": rate["effect"],
+                       "per": f"{rate['amount']} per {rate['unit']}", "ticks": ticks,
+                       "cumulative": rate["cumulative"]})
+        if a.commit:
+            save_set(con, "hp", max(0, int(save_get(con, "hp", 0)) - loss))
     # condition progression
     for r in con.execute("SELECT ac.condition, ac.day_applied FROM active_conditions ac"):
         elapsed = day - (r["day_applied"] or day)
@@ -2344,6 +2536,7 @@ def main(argv=None):
     w = sub.add_parser("wound"); w.add_argument("--location", required=True)
     w.add_argument("--mechanism", default="any"); w.add_argument("--commit", action="store_true")
     trt = sub.add_parser("treat"); trt.add_argument("--id", type=int)
+    trt.add_argument("--condition", help="treat an active condition instead of a wound")
     trt.add_argument("--note"); trt.add_argument("--commit", action="store_true")
     cl = sub.add_parser("clock"); cl.add_argument("actions", nargs="+")
     t = sub.add_parser("turn"); t.add_argument("--action", required=True)
