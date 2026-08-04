@@ -2027,8 +2027,11 @@ def test_an_expired_clock_fires_once_and_stays_inside_its_clock():
         con.close()
         firings = []
         for _ in range(clock - elapsed + 4):
+            # a day of world time now costs a day of water; drink, or the character dies
+            # of thirst partway through and `elapse` stops returning a calendar at all
+            api("consume", "--water", "--food", "--commit", "--source", "the rig's tank")
             payload, code = api("elapse", "--hours", "24", "--commit")
-            assert code == 0
+            assert code == 0 and "calendar" in payload, payload
             firings += payload["calendar"]["expired_clocks"]
         assert firings.count("cinderkin_feud") == 1, f"expiry re-fired: {firings}"
         con = __import__("sqlite3").connect(db)
