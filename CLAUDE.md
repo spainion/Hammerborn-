@@ -151,12 +151,23 @@ wa api attack --zone throat --skill gunplay
 wa api act    --act kill_stranger --victim "a scavenger" --commit
 wa api wound  --location thigh --mechanism gunshot --commit
 wa api clock  draw_weapon aimed_shot reload_revolver
-wa api turn   --action "I cut the valve free" --skill engineering --dc 14 --advance-days 1
+wa api turn   --action "I cut the valve free" --skill engineering --dc 14 --advance-days 1 \
+              --situation "in the dark with no proper tools" --adhoc "-2:one-handed"
 wa api lookup aetherite
 ```
 
 Every one returns a JSON object. `--commit` writes to the database; without it you get a
-preview, which is useful when a player asks "what would happen if".
+preview, which is useful when a player asks "what would happen if". The single exception
+is `--adhoc`: a ruling is a fact about your table rather than about the world, so it is
+counted whether or not the call commits, and the response echoes it under
+`adhoc_recorded`.
+
+`turn`, `resolve` and `shoot` are three doors into the same room. All three take
+`--situation`, `--mods` and `--adhoc`; all three train the skill they exercised when you
+pass `--commit`, and return `progression` either way — `projected_xp` on a preview, the
+committed award otherwise. Use `turn` when time passes or a skill may need learning,
+`resolve` for a bare check, `shoot` when a weapon is involved. Never choose between an
+honest modifier and the character's advancement; you no longer have to.
 
 ---
 
@@ -178,7 +189,13 @@ Then pass the same sentence straight into a roll:
 ```bash
 wa api resolve --skill engineering --dc 14 --situation "working in the dark with no proper tools, and fast"
 wa api shoot --weapon slug_revolver --distance 8 --situation "I brace on the rail and take careful aim at a man who has not seen me"
+wa api turn --action "I cut the valve free" --skill engineering --dc 14 \
+  --situation "working in the dark with no proper tools" --mods rushed --commit
 ```
+
+`turn` reads the action and the situation together, so you do not have to repeat yourself;
+a modifier named in `--mods` is never doubled by the same modifier inferred from the
+sentence, and an exclusive category the sentence already filled is not filled twice.
 
 Three things the matcher gets right, so you can trust it:
 
@@ -227,13 +244,16 @@ supports it. `wa api situation` shows both what is live and what is waiting.
 
 ## Recurring rulings become rules
 
-Ad hoc modifiers are recorded. When the same judgement recurs, promote it:
+Every `--adhoc` you pass to `resolve`, `shoot` or `turn` is counted, committed or not.
+When the same judgement recurs, promote it:
 
 ```bash
 wa api promote --threshold 2      # rulings used twice or more
 ```
 
-This is how the system learns your table's conventions instead of drifting.
+The phrase after the colon is the key, so word a ruling the same way each time and the
+count accumulates. This is how the system learns your table's conventions instead of
+drifting.
 
 ---
 
@@ -260,15 +280,16 @@ wa api resolve --skill engineering --dc 14 \
   --adhoc "-2:working one-handed while holding the hatch"
 ```
 
-`--adhoc` exists for situations the library does not cover. Use it freely, but if the same
-ad hoc modifier comes up twice, define it properly:
+`--adhoc` exists for situations the library does not cover. `shoot` and `turn` take it on
+the same terms. Use it freely, but if the same ad hoc modifier comes up twice — `promote`
+will tell you — define it properly:
 
 ```bash
 wa api forge define --table modifiers --data '{"id":"knee_deep_in_slurry","category":"environment","value":-3,"applies_to":"any","guidance":"Ash-slurry above the knee; movement and footing both suffer.","stacks":"yes"}'
 ```
 
 Unknown modifier names are reported back in `unknown_modifiers` rather than silently
-dropped, so a typo never quietly changes an outcome.
+dropped, so a typo never quietly changes an outcome. That holds on all three routes.
 
 **Some penalties apply themselves.** The Insane sanity band, disabling conditions, and
 bleeding above 3 per round are added automatically and appear in `automatic_penalties`.
@@ -494,7 +515,20 @@ wa api shoot --weapon slug_revolver --distance 6 --zone carotid --mods target_un
 
   `--aim` takes centre_mass, head, legs, arms or unaimed and governs where an uncalled shot
   lands. `--zone` names a specific structure for a called shot and applies its size penalty
-  — the carotid is −5, the cranium −4, a hand −4. Add `--commit` to record the wound.
+  — the carotid is −5, the cranium −4, a hand −4. `--commit` records the shot as practice
+  at the weapon's skill; the hit describes the target, so use `wound --commit` separately
+  when it is the player who was struck.
+
+- **A natural 20 is not just a hit.** `shoot` returns `critical_effect`: the weapon's
+  maximum damage rather than its roll — the Insane band's "max damage" is the only
+  definition of an extreme result this world holds — scaled by the struck zone's
+  multiplier from `hit_zones`, with that zone's rider effect and any condition it
+  inflicts. A critical to the throat is ×2 and bleeding out; a critical to the foot is
+  the roll it already made, and the rider is that they are pinned. Where the anatomy
+  tables define no zone for the structure struck, the response says so and gives maximum
+  damage with no rider — do not invent one. On a check, `resolve` and `turn` return a
+  `critical_effect` that carries the attempt regardless of the total; there is no damage
+  to multiply, so the engine does not pretend otherwise.
 
 - **Weapons have real timing.** A Guild pistol cycles in 1.0 seconds; a slug-rifle 2.2; a
   harpoon 3.0 with an 8-second recrank. Reloading a revolver by hand is 6 seconds. Narrate

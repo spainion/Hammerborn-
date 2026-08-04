@@ -725,6 +725,12 @@ def cmd_turn(con, a):
               "resolution": None, "world": {}}
     progression = None
     learned_skill = None
+    if not a.skill and (getattr(a, "adhoc", None) or getattr(a, "mods", "")):
+        # nothing is rolled without a skill, so named modifiers have nothing to modify —
+        # but a ruling was still made, and rulings are counted wherever they are made
+        result["adhoc_recorded"] = _log_adhoc(con, getattr(a, "adhoc", None))
+        result["note"] = ("no --skill, so nothing was rolled and --mods/--adhoc changed no "
+                          "outcome; any ad hoc ruling was still counted for `promote`")
     if a.skill:
         sk = one(con,
                  "SELECT s.*, COALESCE(k.rank,0) rank FROM skills s "
@@ -775,8 +781,22 @@ def cmd_turn(con, a):
         if support["unknown"]:
             fail("unknown supporting skill(s)", ", ".join(support["unknown"]))
         mod += support["total"]
-        inferred, _all_matches = _infer_modifiers(con, a.action)
-        mod += sum(item["value"] for item in inferred)
+        # the action is itself a description of the scene, and --situation adds whatever
+        # the sentence did not say. One inference over both, so a modifier named in the
+        # action and repeated in the situation is still applied once.
+        scene_text = " ".join(part for part in (a.action, getattr(a, "situation", None)) if part)
+        scene = _scene_modifiers(con, mods=getattr(a, "mods", ""), adhoc=getattr(a, "adhoc", None),
+                                 situation=scene_text, applies_class=_skill_class(sk["id"]))
+        if scene["mismatched"]:
+            result["mismatched_modifiers"] = scene["mismatched"]
+        if scene["unknown"]:
+            result["unknown_modifiers"] = scene["unknown"]
+            result["hint"] = "see: wa api modifiers"
+        result["adhoc_recorded"] = scene["adhoc_recorded"]
+        named = [{"source": m["id"], "value": m["value"], "guidance": m["guidance"]}
+                 for m in scene["applied"]]
+        inferred = scene["inferred"]
+        mod += sum(item["value"] for item in scene["parts"])
         declared = [item.strip() for item in a.context.split(",") if item.strip()]
         action_class = "melee" if sk["id"] == "brawl" else "ranged" if sk["id"] == "gunplay" else "any"
         identity, identity_dormant = _identity_effects(con, sk["id"], action_class, declared)
@@ -798,13 +818,18 @@ def cmd_turn(con, a):
                                 "attempt_assessment": assessment}
         result["resolution"]["supporting_skills"] = support
         result["resolution"]["inferred_from_action"] = inferred
+        result["resolution"]["named_modifiers"] = scene["applied"]
         result["resolution"]["identity_effects"] = identity
+        crit = _check_critical(con, outcome, dc, total)
+        if crit:
+            result["resolution"]["critical_effect"] = crit
         if identity_dormant:
             result["resolution"]["identity_dormant"] = identity_dormant
         result["resolution"]["modifier_breakdown"] = (
             [{"source": f"{sk['attr']} {attr['score']}", "value": modifier(attr["score"])},
              {"source": f"{sk['id']} rank", "value": sk["rank"]}]
             + support["applied"]
+            + named
             + [{"source": f"{item['modifier']} (action)", "value": item["value"],
                 "guidance": item["guidance"]} for item in inferred]
             + [{"source": item["source"], "value": item["value"], "guidance": item["note"]}
@@ -2587,7 +2612,17 @@ def _automatic_mods(con, skill_id):
 
 
 def _log_adhoc(con, adhoc_list):
+    """Record every ad hoc ruling so `promote` can see which ones recur.
+
+    A ruling is a fact about the table, not about the world: it costs the character
+    nothing and changes no state, so it is logged whether or not the call commits.
+    Gating this on --commit meant a game master who previewed a judgement — which is
+    what the documented examples do — taught the system nothing, and `promote` only
+    ever offered the rows that shipped in the dump. Returns what was recorded so the
+    caller can show it rather than writing silently.
+    """
     day = int(save_get(con, "day", 1))
+    recorded = []
     for item in adhoc_list or []:
         val, _, why = str(item).partition(":")
         try:
@@ -2599,7 +2634,151 @@ def _log_adhoc(con, adhoc_list):
                        VALUES(?,?,1,?,?)
                        ON CONFLICT(phrase) DO UPDATE SET uses=uses+1, last_day=excluded.last_day""",
                     (key, v, day, day))
+        uses = con.execute("SELECT uses FROM adhoc_log WHERE phrase=?", (key,)).fetchone()[0]
+        recorded.append({"phrase": key, "value": v, "uses": uses})
+    if recorded:
+        con.commit()
+    return recorded
+
+
+def _scene_modifiers(con, *, mods, adhoc, situation, applies_class):
+    """Everything the scene contributes to one roll: named modifiers, ad hoc rulings,
+    and whatever a plainly described situation implies.
+
+    One implementation for `resolve`, `shoot` and `turn`, so the same sentence reads the
+    same way whichever route the game master takes, and so an ad hoc ruling is recorded
+    from all three rather than from one branch of one command.
+    """
+    applied, _total, unknown, mismatched = _collect_mods(con, mods, adhoc, applies_class)
+    parts = [{"source": m["id"], "value": m["value"], "guidance": m["guidance"]}
+             for m in applied]
+    inferred = []
+    if situation:
+        chosen, _all = _infer_modifiers(con, situation)
+        have = {m["id"] for m in applied}
+        # a named modifier already occupies its exclusive category; inference must not
+        # stack a second cover or a second aim on top of the one the GM chose
+        exclusive_categories = {m["category"] for m in applied
+                                if m.get("category") in {"aim", "cover", "target"}}
+        for m in chosen:
+            if m["modifier"] not in have and m["category"] not in exclusive_categories:
+                inferred.append(m)
+                parts.append({"source": f"{m['modifier']} (inferred)", "value": m["value"],
+                              "guidance": f"matched '{m['matched_phrase']}'"})
+    return {"parts": parts, "applied": applied, "inferred": inferred,
+            "unknown": unknown, "mismatched": mismatched,
+            "adhoc_recorded": _log_adhoc(con, adhoc)}
+
+
+def _train_skill(con, *, skill, action, dc, die, total, outcome, modifier):
+    """Persist one exercised skill. Every route that resolves a check trains the skill it
+    exercised — a committed `resolve` or `shoot` is as much practice as a committed `turn`,
+    and a game master should never have to choose between honest modifiers and advancement.
+    """
+    try:
+        progression = record_skill_use(
+            con, skill=skill, action=action, dc=dc, die=die, total=total,
+            outcome=outcome, modifier=modifier, day=int(save_get(con, "day", 1)))
+    except ValueError as ex:
+        return {"committed": False, "skill": skill, "error": str(ex)}
+    progression["committed"] = True
     con.commit()
+    return progression
+
+
+def _dice_rule(con):
+    """What this world says a natural 20 and a natural 1 are, in its own words."""
+    r = one(con, "SELECT rule FROM rules WHERE category='dice' AND rule LIKE '%atural 20%'")
+    return r["rule"] if r else "Natural 20 is a critical success; natural 1 is a fumble."
+
+
+def _check_critical(con, outcome, dc, total):
+    """A critical on a check that deals no damage. It is still not an ordinary success:
+    the die carries the attempt regardless of the total, and it earns more practice."""
+    if outcome != "critical":
+        return None
+    return {"rule": _dice_rule(con),
+            "counts_as": "success regardless of the total",
+            "carried_the_roll": total < dc,
+            "damage": None,
+            "note": ("A check inflicts no damage, so the engine has no multiplier to give. "
+                     "The mechanical rider is that the total did not have to reach the DC, "
+                     "and the attempt trains the skill harder when committed."),
+            "narrate": "the bonus detail the rules table asks for: something extra the character gets"}
+
+
+def _zone_for_sub_location(con, sub):
+    """The called-shot zone a struck structure belongs to.
+
+    Matched on the engine's own names rather than a hand-written table: a hit_zones row
+    applies when its zone appears in the struck sub-location's id, name or parent region
+    — 'temple' in temple_sub, 'throat' in the carotid's parent, 'hand' in hand_sub. Where
+    nothing matches, the anatomy tables simply define no zone for that structure and the
+    caller must not invent one.
+    """
+    def hit(token, sub_row):
+        pattern = r"(?<![a-z])" + re.escape(token) + r"(?![a-z])"
+        for hay in (sub_row["id"].replace("_", " "), (sub_row["name"] or "").lower(),
+                    (sub_row["parent"] or "").replace("_", " ")):
+            if re.search(pattern, hay):
+                return True
+        return False
+
+    zones = rows(con, "SELECT * FROM hit_zones")
+    for exact in (True, False):
+        best = None
+        for z in zones:
+            token = z["zone"].replace("_", " ")
+            if not exact:
+                token = token.split(" ")[-1]        # weapon_hand also answers to 'hand'
+            if hit(token, sub):
+                if best is None or abs(z["dmg_mult"] - 1.0) > abs(best["dmg_mult"] - 1.0):
+                    best = z
+        if best:
+            return best
+    return None
+
+
+def _critical_hit(con, sub, damage_roll):
+    """What a natural 20 does to a hit, using only what the tables already state.
+
+    Two facts exist in the data and neither was reaching the shot. The Insane band's
+    effects define the world's one notion of an extreme damage result — 'max damage' —
+    so a critical takes the weapon's maximum rather than its roll. And `hit_zones` gives
+    each zone a damage multiplier and a rider effect, so a critical to the throat is not
+    a critical to the foot. A zone whose multiplier is below one never makes a critical
+    worse than the roll it replaced; its rider — disarmed, pinned — is the point.
+    """
+    zone = _zone_for_sub_location(con, sub)
+    mult = zone["dmg_mult"] if zone else 1.0
+    maximum = damage_roll.get("maximum", damage_roll.get("raw", 0))
+    rolled = damage_roll.get("raw", 0)
+    applied = max(rolled, int(round(maximum * mult)))
+    band_row = one(con, "SELECT name,effects FROM bands WHERE kind='sanity' AND effects LIKE '%max damage%'")
+    effect = {
+        "rule": _dice_rule(con),
+        "max_damage_basis": (f"the {band_row['name']} band states 'max damage'; it is the "
+                             "only definition of an extreme damage result this world holds"
+                             if band_row else "maximum weapon damage"),
+        "rolled_damage": rolled, "maximum_damage": maximum,
+        "damage_multiplier": mult, "damage_applied": applied,
+        "zone": zone["zone"] if zone else None,
+        "zone_effect": zone["effect"] if zone else None,
+        # a zone worth less than the weapon's maximum must not turn a good roll into a
+        # worse one; when that happens the roll stands and the rider is what the crit gives
+        "rolled_damage_kept": rolled > int(round(maximum * mult)),
+    }
+    if zone and zone["condition"]:
+        effect["inflicts"] = one(con, "SELECT * FROM conditions WHERE id=?", (zone["condition"],))
+    if not zone:
+        effect["note"] = (f"no hit_zones row covers the {sub['name'].lower()}, so the critical "
+                          "is maximum damage with no rider; the tables state nothing further")
+    damage_roll["rolled_raw"] = rolled
+    damage_roll["raw"] = applied
+    damage_roll["critical"] = True
+    damage_roll["critical_rule"] = ("a natural 20 deals the weapon's maximum, scaled by the "
+                                    "struck zone's multiplier, so `raw` may exceed `maximum`")
+    return effect
 
 
 def cmd_resolve(con, a):
@@ -2616,20 +2795,11 @@ def cmd_resolve(con, a):
     if support["unknown"]:
         fail("unknown supporting skill(s)", ", ".join(support["unknown"]))
     parts.extend(support["applied"])
-    applied, _, unknown, mismatched = _collect_mods(con, a.mods, a.adhoc, _skill_class(sk["id"]))
-    parts.extend({"source": m["id"], "value": m["value"], "guidance": m["guidance"]} for m in applied)
-
-    inferred = []
-    if getattr(a, "situation", None):
-        chosen, _all = _infer_modifiers(con, a.situation)
-        have = {m["id"] for m in applied}
-        exclusive_categories = {m["category"] for m in applied
-                                if m.get("category") in {"aim", "cover", "target"}}
-        for m in chosen:
-            if m["modifier"] not in have and m["category"] not in exclusive_categories:
-                inferred.append(m)
-                parts.append({"source": f"{m['modifier']} (inferred)", "value": m["value"],
-                              "guidance": f"matched '{m['matched_phrase']}'"})
+    scene = _scene_modifiers(con, mods=a.mods, adhoc=a.adhoc,
+                             situation=getattr(a, "situation", None),
+                             applies_class=_skill_class(sk["id"]))
+    unknown, mismatched, inferred = scene["unknown"], scene["mismatched"], scene["inferred"]
+    parts.extend(scene["parts"])
 
     declared = [c.strip() for c in (getattr(a, "context", "") or "").split(",") if c.strip()]
     ident_applied, ident_skipped = _identity_effects(con, sk["id"], "any", declared)
@@ -2638,19 +2808,32 @@ def cmd_resolve(con, a):
 
     auto = _automatic_mods(con, sk["id"])
     parts.extend(auto)
-    if a.commit:
-        _log_adhoc(con, a.adhoc)
     total_mod = sum(p["value"] for p in parts)
     die = random.randint(1, 20)
     total = die + total_mod
     dc = a.dc if a.dc is not None else 11
+    outcome = ("critical" if die == 20 else "fumble" if die == 1
+               else "success" if total >= dc else "failure")
     res = {"ok": True, "skill": sk["id"], "die": die, "modifier_total": total_mod,
            "total": total, "dc": dc, "margin": total - dc,
-           "outcome": ("critical" if die == 20 else "fumble" if die == 1
-                       else "success" if total >= dc else "failure"),
+           "outcome": outcome,
            "breakdown": parts, "automatic_penalties": auto,
            "identity_effects": ident_applied, "inferred_from_situation": inferred,
-           "supporting_skills": support}
+           "supporting_skills": support,
+           "adhoc_recorded": scene["adhoc_recorded"], "committed": bool(a.commit)}
+    crit = _check_critical(con, outcome, dc, total)
+    if crit:
+        res["critical_effect"] = crit
+    # a committed check is practice. Without this a game master had to run the same
+    # action twice — once through `resolve` for the modifiers, once through `turn` for
+    # the experience — or give up one of them.
+    action = (getattr(a, "action", None) or getattr(a, "situation", None)
+              or f"{sk['id']} check")
+    res["progression"] = (_train_skill(con, skill=sk["id"], action=action, dc=dc, die=die,
+                                       total=total, outcome=outcome, modifier=total_mod)
+                          if a.commit else
+                          {"committed": False, "skill": sk["id"],
+                           "projected_xp": award_for(outcome, dc, total_mod)})
     if ident_skipped:
         res["identity_dormant"] = ident_skipped
     if unknown:
@@ -2705,20 +2888,11 @@ def cmd_shoot(con, a):
     if band_row:
         parts.append({"source": f"range {band_row['band']} ({a.distance}m)",
                       "value": band_row["modifier"]})
-    applied, _, unknown, mismatched = _collect_mods(con, a.mods, a.adhoc, applies_class_for(wpn))
-    parts.extend({"source": m["id"], "value": m["value"], "guidance": m["guidance"]} for m in applied)
-
-    inferred = []
-    if getattr(a, "situation", None):
-        chosen, _all = _infer_modifiers(con, a.situation)
-        have = {m["id"] for m in applied}
-        exclusive_categories = {m["category"] for m in applied
-                                if m.get("category") in {"aim", "cover", "target"}}
-        for m in chosen:
-            if m["modifier"] not in have and m["category"] not in exclusive_categories:
-                inferred.append(m)
-                parts.append({"source": f"{m['modifier']} (inferred)", "value": m["value"],
-                              "guidance": f"matched '{m['matched_phrase']}'"})
+    scene = _scene_modifiers(con, mods=a.mods, adhoc=a.adhoc,
+                             situation=getattr(a, "situation", None),
+                             applies_class=applies_class_for(wpn))
+    unknown, mismatched, inferred = scene["unknown"], scene["mismatched"], scene["inferred"]
+    parts.extend(scene["parts"])
     declared = [c.strip() for c in (getattr(a, "context", "") or "").split(",") if c.strip()]
     ident_applied, _skipped = _identity_effects(con, skill_id, applies_class_for(wpn), declared)
     for e in ident_applied:
@@ -2744,8 +2918,9 @@ def cmd_shoot(con, a):
     total = die + total_mod
     dc = a.dc if a.dc is not None else 9
     hit = die == 20 or (die != 1 and total >= dc)
+    outcome = "critical" if die == 20 else "fumble" if die == 1 else "hit" if hit else "miss"
 
-    res = {"ok": True, "committed": False,
+    res = {"ok": True, "committed": bool(a.commit),
            "weapon": {"id": wpn["id"], "name": wpn["name"], "damage": wpn["damage"],
                       "damage_type": wpn["damage_type"], "cycle_seconds": wpn["cycle_seconds"],
                       "reload_seconds": wpn["reload_seconds"], "capacity": wpn["capacity"],
@@ -2756,8 +2931,8 @@ def cmd_shoot(con, a):
            "identity_effects": ident_applied,
            "supporting_skills": support,
            "inferred_from_situation": inferred,
-           "outcome": ("critical" if die == 20 else "fumble" if die == 1
-                       else "hit" if hit else "miss"),
+           "adhoc_recorded": scene["adhoc_recorded"],
+           "outcome": outcome,
            "timing": {"cycle_seconds": wpn["cycle_seconds"],
                       "reload_seconds": wpn["reload_seconds"],
                       "note": f"next shot available after {wpn['cycle_seconds']}s"}}
@@ -2765,6 +2940,19 @@ def cmd_shoot(con, a):
         res["unknown_modifiers"] = unknown
     if mismatched:
         res["mismatched_modifiers"] = mismatched
+    # a shot is practice at shooting. `turn` was the only route that trained a skill,
+    # which forced the game master to choose between a real ballistic resolution and
+    # the character ever getting better at it.
+    shot_action = (getattr(a, "situation", None)
+                   or f"{outcome} with {wpn['name']}"
+                   + (f" at {a.distance}m" if a.distance is not None else ""))
+    # the progression ledger counts successes and failures, not hits and misses
+    trained_outcome = {"hit": "success", "miss": "failure"}.get(outcome, outcome)
+    res["progression"] = (_train_skill(con, skill=skill_id, action=shot_action, dc=dc, die=die,
+                                       total=total, outcome=trained_outcome, modifier=total_mod)
+                          if a.commit else
+                          {"committed": False, "skill": skill_id,
+                           "projected_xp": award_for(trained_outcome, dc, total_mod)})
 
     if hit:
         if not sub:
@@ -2780,6 +2968,11 @@ def cmd_shoot(con, a):
                                "structures": sub["structures"],
                                "armour_typical": sub["armour_typical"], "effect": sub["effect"]}
         damage_roll = roll_damage(wpn["damage"], strength_modifier=modifier(attr["score"]))
+        if die == 20:
+            # a natural 20 used to reach the wound tables looking exactly like an ordinary
+            # hit. It now takes maximum damage by the Insane band's own definition, scaled
+            # by the struck zone's multiplier, and carries that zone's rider effect.
+            res["critical_effect"] = _critical_hit(con, sub, damage_roll)
         trauma = resolve_trauma(
             damage_type=wpn["damage_type"], parent=sub["parent"],
             raw_damage=damage_roll["raw"], armour=sub["armour_typical"],
@@ -2974,6 +3167,10 @@ def main(argv=None):
     t = sub.add_parser("turn"); t.add_argument("--action", required=True)
     t.add_argument("--skill"); t.add_argument("--dc", type=int)
     t.add_argument("--support", default="", help="comma-separated related skills bearing on the action")
+    t.add_argument("--situation", help="describe the scene; modifiers are inferred, as in resolve")
+    t.add_argument("--mods", default="", help="comma-separated modifier ids from `wa api modifiers`")
+    t.add_argument("--adhoc", action="append",
+                   help="game master ruling the library does not cover: '-2:reason'")
     t.add_argument("--context", default="", help="comma-separated active context keys")
     t.add_argument("--attribute", help="attribute proposed when an unknown skill needs forging")
     t.add_argument("--learn", action="store_true",
@@ -2997,7 +3194,9 @@ def main(argv=None):
     rs.add_argument("--situation", help="describe the scene; modifiers are inferred")
     rs.add_argument("--support", default="", help="comma-separated related skills bearing on the action")
     rs.add_argument("--context", help="comma-separated context keys, e.g. exertion_round_3")
-    rs.add_argument("--commit", action="store_true", help="record ad-hoc rulings")
+    rs.add_argument("--action", help="what the character is doing, recorded in action_history")
+    rs.add_argument("--commit", action="store_true",
+                    help="train the skill and record the attempt in action_history")
     sh = sub.add_parser("shoot")
     sh.add_argument("--weapon", required=True); sh.add_argument("--distance", type=int)
     sh.add_argument("--zone"); sh.add_argument("--aim", default="unaimed")
