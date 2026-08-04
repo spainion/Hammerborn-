@@ -198,6 +198,14 @@ port_root = tempfile.mkdtemp(prefix="wa_ports_")
 def writer_port(index):
     db = os.path.join(port_root, f"port_{index}.db")
     shutil.copy(DB_PATH, db)
+    # This measures concurrent writes over many days, not survival. The shipped save
+    # carries an untreated bleed, which now costs hit points, so bind it and start whole
+    # or every port dies of it two days into the run and tests nothing.
+    con = sqlite3.connect(db)
+    con.execute("DELETE FROM active_conditions")
+    con.execute("UPDATE save SET value=(SELECT value FROM save WHERE key='hp_max') WHERE key='hp'")
+    con.commit()
+    con.close()
     calls = 0
     learned = f"portcraft_{index}"
     result, code, err = api(
