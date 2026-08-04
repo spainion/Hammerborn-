@@ -1426,6 +1426,42 @@ def test_scene_cues_match_whole_words_only():
         "from_vehicle", "target_running", "cover_partial", "ash_haze", "light_dim"}
 
 
+def test_the_first_time_counts_for_every_act_that_costs_something():
+    """"Nothing prepares anyone for the first one" was keyed to violence alone."""
+    with tempfile.TemporaryDirectory() as tmp:
+        db = os.path.join(tmp, "first.db")
+        shutil.copy(os.path.join(ROOT, "db", "wandering_age.db"), db)
+        env = dict(os.environ, WANDERING_AGE_DB=db)
+
+        def act(act_id):
+            proc = subprocess.run([sys.executable, os.path.join(ROOT, "wa"), "api", "act",
+                                   "--act", act_id, "--victim", "someone"],
+                                  cwd=ROOT, env=env, capture_output=True, text=True)
+            payload = json.loads(proc.stdout)
+            factors = {f["source"] for f in payload["factors"]}
+            prior = next(f["id"] for f in payload["factors"] if f["source"] == "habituation")
+            return payload, "first_time" in factors, prior
+
+        # a first torture, enslavement or betrayal is a first time as surely as a first killing
+        for act_id in ("torture", "enslave", "betray_contract", "theft_violent"):
+            payload, first, prior = act(act_id)
+            assert prior == "0 prior", (act_id, prior)
+            assert first, f"{act_id} ({payload['category']}) carried no first-time weight"
+
+        # acts that restore rather than cost do not get it
+        for act_id in ("bury_dead", "keep_oath_costly"):
+            payload, first, _ = act(act_id)
+            assert payload["base_weight"] < 0 and not first, act_id
+
+        # and it is genuinely the *first* time only
+        con = __import__("sqlite3").connect(db)
+        con.execute("UPDATE habituation SET count=3 WHERE act='torture'")
+        con.commit()
+        con.close()
+        _, first, prior = act("torture")
+        assert prior == "3 prior" and not first, "a repeat still counted as the first"
+
+
 def test_mercy_never_makes_a_character_crueller():
     """The direction lives in the scale; an act of mercy must move cruelty downward."""
     from wandering_age.mechanics import AXIS_SCALES, axis_movements

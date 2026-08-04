@@ -327,7 +327,12 @@ def cmd_act(con, a):
     mult *= hab_mult
     factors.append({"source": "habituation", "id": f"{n} prior", "multiplier": round(hab_mult, 3),
                     "teaching": "each repetition lands lighter, which is the danger"})
-    first = act["category"] == "violence" and n == 0
+    # "nothing prepares anyone for the first one" is not a fact about violence in
+    # particular. Keyed to that one category, a first torture, a first enslavement and a
+    # first betrayal all reported "0 prior" and carried no first-time weight at all. What
+    # marks the acts it should cover is that they cost the character something, which the
+    # table already states as a positive base weight; restorative acts carry a negative one.
+    first = base > 0 and n == 0
     if first:
         mult *= 1.6
         factors.append({"source": "first_time", "id": "never before", "multiplier": 1.6,
