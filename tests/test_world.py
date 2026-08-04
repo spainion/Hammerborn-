@@ -2396,6 +2396,204 @@ def test_sepsis_charges_a_worsening_price_each_day():
         assert charges[2] > charges[0], f"'cumulative per day' did not worsen: {charges}"
 
 
+# --------------------------------------------------- attacks made at the player character
+#
+# Four playtests all stalled on the same thing: when the raiders shot back there was no
+# command for it, so the game master picked the hit location by hand — which is picking the
+# severity, which is deciding whether the player lives. These tests hold the other
+# direction honest: the attacker's roll comes off the enemies table, the location still
+# falls out of the d100, and the player's madness and thirst stay out of it.
+
+
+def _wreck_the_player(sql):
+    """A player who is bleeding, mad and thirsty — the state that used to leak."""
+    sql("UPDATE save SET value='20' WHERE key='sanity'")
+    sql("UPDATE save SET value='6' WHERE key='hp'")
+    sql("INSERT INTO active_wounds(wound,location,day_taken,treated) "
+        "VALUES('femoral','thigh',1,0)")
+
+
+def test_incoming_never_borrows_the_players_sheet():
+    db, api, tmp = _isolated("incoming_clean")
+    try:
+        con = __import__("sqlite3").connect(db)
+        _wreck_the_player(lambda s, *p: con.execute(s, p))
+        con.commit(); con.close()
+        # the player's own shot picks all of that up, and should
+        mine, code = api("shoot", "--weapon", "slug_revolver", "--distance", "10")
+        assert code == 0 and mine["breakdown"], mine
+        assert any("Insane" in str(p["source"]) or "bleeding" in str(p["source"])
+                   for p in mine["breakdown"]), "the player's own shot lost its penalties"
+        # the raider shooting back must not
+        theirs, code = api("incoming", "--attacker", "clan_reaver", "--distance", "40")
+        assert code == 0 and theirs["ok"], theirs
+        sources = " ".join(str(p["source"]) for p in theirs["breakdown"]).lower()
+        for leak in ("insane", "bleeding", "thirst", "sanity", "gunplay rank",
+                     "technomancer", "thin_lung"):
+            assert leak not in sources, f"the player's {leak} reached the attacker's roll: {sources}"
+        assert "automatic_penalties" not in theirs
+        assert any("Clan reaver attack" in str(p["source"]) for p in theirs["breakdown"]), theirs
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_incoming_rolls_the_hit_location_rather_than_letting_anyone_choose():
+    """Severity is a consequence of the d100, not of the game master's nerve."""
+    db, api, tmp = _isolated("incoming_d100")
+    try:
+        seen, rolled = set(), 0
+        for _ in range(40):
+            d, code = api("incoming", "--attacker", "technocrat_enforcer", "--distance", "20",
+                          "--aim", "unaimed", "--attack-bonus", "40")
+            assert code == 0, d
+            if d["outcome"] == "fumble":   # a natural 1 misses whatever the modifiers say
+                continue
+            assert d["outcome"] in ("hit", "critical"), d
+            assert "hit_location" in d and "location_roll" in d, d
+            assert 1 <= d["location_roll"]["d100"] <= 100
+            seen.add(d["hit_location"]["id"]); rolled += 1
+        assert rolled >= 30 and len(seen) > 3, f"the d100 is not moving: {seen}"
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_incoming_hands_the_wound_to_the_existing_wound_path():
+    db, api, tmp = _isolated("incoming_wound")
+    try:
+        for _ in range(40):
+            d, code = api("incoming", "--attacker", "clan_reaver", "--distance", "40",
+                          "--attack-bonus", "40", "--zone", "femoral_sub",
+                          "--defender-armour", "none")
+            assert code == 0, d
+            if d.get("apply_with"):
+                break
+        else:
+            raise AssertionError("forty called shots at the femoral produced no wound to apply")
+        assert d["persists"] is False and d["committed"] is False
+        parts = d["apply_with"].split()
+        assert parts[:3] == ["wa", "api", "wound"], d["apply_with"]
+        before, _ = api("state")
+        applied, code = api(*parts[2:])
+        assert code == 0 and applied["ok"], applied
+        assert applied["wound"]["id"] == d["wound"]["id"], "the wound changed on the way over"
+        after, _ = api("state")
+        assert after["vitals"]["hp"] < before["vitals"]["hp"], "the committed wound cost nothing"
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_incoming_uses_the_defenders_cover_and_numbers():
+    db, api, tmp = _isolated("incoming_defence")
+    try:
+        api("cover", "--take", "heavy_iron")
+        d, code = api("incoming", "--attacker", "clan_reaver", "--distance", "40")
+        assert code == 0, d
+        cover = [p for p in d["defence"] if p["value"] == -4]
+        assert cover, f"the cover the player is actually behind was ignored: {d['defence']}"
+        assert "heavy_iron" in d["defender_cover"]
+        # and the group arithmetic is the same arithmetic `group` reports
+        grp, _ = api("group", "--enemies", "4", "--allies", "1")
+        many, code = api("incoming", "--attacker", "clan_reaver", "--distance", "40",
+                         "--attackers", "4", "--defender-allies", "1")
+        assert code == 0, many
+        swing = [p for p in many["breakdown"] if str(p["source"]).startswith("group:")]
+        assert swing and swing[0]["value"] == -grp["defence_modifier"], (swing, grp)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_incoming_returns_the_same_narration_material_shoot_does():
+    db, api, tmp = _isolated("incoming_texture")
+    try:
+        for _ in range(40):
+            d, code = api("incoming", "--attacker", "clan_reaver", "--distance", "40",
+                          "--attack-bonus", "40", "--aim", "centre_mass",
+                          "--defender-armour", "none")
+            assert code == 0, d
+            if "texture" in d:
+                break
+        else:
+            raise AssertionError("no incoming hit produced texture")
+        for key in ("the_moment", "the_sound", "their_body", "your_body", "seconds_after"):
+            assert d["texture"][key], f"texture missing {key}"
+        # the texture table is written from the shooter's chair; coming the other way the
+        # columns change owner, and the payload has to say so or the prose gets it wrong
+        assert "their_body" in d["texture_perspective"]
+        assert d["first_person"]["perspective"] == "first_person"
+        assert d["first_person"]["tense"] == "present"
+        assert d["first_person"]["text"].strip()
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_incoming_refuses_rather_than_inventing_a_number():
+    db, api, tmp = _isolated("incoming_refusals")
+    try:
+        for args in (("incoming",),
+                     ("incoming", "--attacker", "no_such_enemy"),
+                     ("incoming", "--attacker", "clan_reaver", "--distance", "-4"),
+                     ("incoming", "--attacker", "clan_reaver", "--aim", "elbow"),
+                     ("incoming", "--attacker", "clan_reaver", "--zone", "gizzard"),
+                     ("incoming", "--attacker", "clan_reaver", "--defender-cover", "fog"),
+                     ("incoming", "--attacker", "clan_reaver", "--defender-armour", "hope"),
+                     # a bite is not in the weapons table, so the engine asks instead of guessing
+                     ("incoming", "--attacker", "yard_dog", "--distance", "2"),
+                     # a +STR expression with no stated strength is a number nobody has
+                     ("incoming", "--attack-bonus", "3", "--weapon", "salvage_blade")):
+            d, code = api(*args)
+            assert code == 1, f"{args} should have been refused: {d}"
+            assert d["ok"] is False and d["error"] and d["hint"], f"{args}: {d}"
+        # beyond the weapon's reach is not a miss, and not a refusal either
+        d, code = api("incoming", "--attacker", "clan_reaver", "--distance", "900")
+        assert code == 0 and d["outcome"] == "out_of_range", d
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_situation_read_as_incoming_drops_the_players_own_burdens():
+    db, api, tmp = _isolated("situation_incoming")
+    try:
+        con = __import__("sqlite3").connect(db)
+        _wreck_the_player(lambda s, *p: con.execute(s, p))
+        con.commit(); con.close()
+        scene = "shooting at a man sprinting, he ducks behind packing crates"
+        mine, code = api("situation", scene)
+        assert code == 0 and mine["automatic_penalties"], "the player's own scene lost its penalties"
+        theirs, code = api("situation", scene, "--incoming")
+        assert code == 0, theirs
+        assert theirs["automatic_penalties"] == [], theirs["automatic_penalties"]
+        assert theirs["identity_effects"] == [], theirs["identity_effects"]
+        assert theirs["reading"] == "incoming" and theirs["excluded"]
+        assert theirs["apply_with"].startswith("wa api incoming"), theirs["apply_with"]
+        # the scene still reads: the enemy's shot at a running target is still -2
+        assert theirs["net_modifier"] == sum(m["value"] for m in theirs["inferred_modifiers"])
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_the_gm_protocol_documents_how_an_enemy_attacks():
+    """A command the protocol does not mention is a command the game master will not use."""
+    body = open(os.path.join(ROOT, "CLAUDE.md"), encoding="utf-8").read()
+    for topic in ("wa api incoming", "--attacker", "--wound", "--defender-cover"):
+        assert topic in body, f"CLAUDE.md does not cover '{topic}'"
+
+
+def test_wound_accepts_the_row_incoming_already_resolved():
+    """Committing must not roll severity a second time and overrule the first."""
+    db, api, tmp = _isolated("wound_named")
+    try:
+        d, code = api("wound", "--location", "thigh", "--mechanism", "gunshot",
+                      "--wound", "femoral")
+        assert code == 0 and d["wound"]["id"] == "femoral", d
+        d, code = api("wound", "--location", "thigh", "--wound", "no_such_wound")
+        assert code == 1 and d["hint"], d
+        # a wound belonging to another location is refused rather than quietly relocated
+        d, code = api("wound", "--location", "thigh", "--wound", "skull_pen")
+        assert code == 1 and "skull" in d["error"], d
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 if __name__ == "__main__":
     fns = [(n, f) for n, f in sorted(globals().items()) if n.startswith("test_")]
     failed = 0
