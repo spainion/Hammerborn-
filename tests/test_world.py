@@ -6,6 +6,7 @@ import subprocess
 import json
 import shutil
 import tempfile
+import re
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "src"))
@@ -1321,6 +1322,57 @@ def test_living_society_covers_ownership_families_politics_and_new_city_types():
     assert {"caravan", "raft", "cable"} <= families
     assert con.execute("SELECT COUNT(*) FROM cities WHERE family IN ('caravan','raft','cable')").fetchone()[0] == 3
     con.close()
+
+
+def test_local_verify_runs_the_real_workflow_and_can_actually_fail():
+    """`wa verify` is the CI guarantee without a hosted runner, so it must not be a rubber stamp."""
+    verify = os.path.join(ROOT, "tools", "verify.py")
+
+    # it reads the real workflow, and lists every step the workflow declares
+    listed = subprocess.run([sys.executable, verify, "--list"], cwd=ROOT,
+                            capture_output=True, text=True)
+    assert listed.returncode == 0, listed.stderr
+    with open(os.path.join(ROOT, ".github", "workflows", "ci.yml"), encoding="utf-8") as fh:
+        workflow = fh.read()
+    declared = re.findall(r"^\s+- name: (.+)$", workflow, re.M)
+    assert declared, "the workflow declares no named steps"
+    for name in declared:
+        assert name.strip() in listed.stdout, f"verify does not know about step {name!r}"
+
+    with tempfile.TemporaryDirectory() as tmp:
+        def run_workflow(body, *extra):
+            path = os.path.join(tmp, "wf.yml")
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(body)
+            return subprocess.run([sys.executable, verify, "--workflow", path, *extra],
+                                  cwd=ROOT, capture_output=True, text=True)
+
+        passing = run_workflow(
+            "name: t\non: [push]\njobs:\n  j:\n    runs-on: ubuntu-latest\n    steps:\n"
+            "      - name: easy\n        run: true\n")
+        assert passing.returncode == 0 and "1/1" in passing.stdout, passing.stdout[-400:]
+
+        # a failing step must fail the run, be named, and stop the sequence
+        failing = run_workflow(
+            "name: t\non: [push]\njobs:\n  j:\n    runs-on: ubuntu-latest\n    steps:\n"
+            "      - name: easy\n        run: true\n"
+            "      - name: doomed\n        run: echo boom >&2; exit 3\n"
+            "      - name: unreached\n        run: true\n")
+        assert failing.returncode == 1, failing.stdout[-400:]
+        assert "doomed" in failing.stdout and "exit 3" in failing.stdout
+        assert "not reached" in failing.stdout
+
+        # a multi-line block step runs every line, and a failure anywhere in it counts
+        block = run_workflow(
+            "name: t\non: [push]\njobs:\n  j:\n    runs-on: ubuntu-latest\n    steps:\n"
+            "      - name: block\n        run: |\n          true\n          exit 4\n")
+        assert block.returncode == 1 and "block" in block.stdout, block.stdout[-400:]
+
+        # an unreadable workflow is an error, never a silent pass
+        broken = run_workflow(
+            "name: t\non: [push]\njobs:\n  j:\n    runs-on: ubuntu-latest\n    steps:\n"
+            "      - name: nothing-to-do\n        with: {}\n")
+        assert broken.returncode == 2, broken.stdout[-300:]
 
 
 def test_getting_worse_never_makes_a_character_mechanically_better():
