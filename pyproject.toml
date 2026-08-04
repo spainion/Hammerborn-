@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "wandering-age"
-version = "1.0.21"
+version = "1.0.22"
 description = "A database-driven grimdark RPG engine with relative morality and grounded technology"
 readme = "README.md"
 requires-python = ">=3.11"
