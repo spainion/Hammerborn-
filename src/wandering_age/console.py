@@ -435,6 +435,16 @@ def main():
         p = split(a[1], 3); cd = None if p[2] in ("-", "") else int(p[2])
         q("INSERT OR REPLACE INTO hooks(id,hook,clock_days) VALUES(?,?,?)", (p[0], p[1], cd)); con.commit(); print("hook added")
     elif k == "item":
+        # `wa item glorpwidget 5` used to succeed and leave the audit warning about an
+        # inventory row nothing defines. Trade goods are legitimate stock too, so accept
+        # either and refuse the rest while the GM is still here to fix it.
+        known = q("SELECT 1 FROM items WHERE id=? UNION SELECT 1 FROM trade_goods WHERE id=?",
+                  (a[1], a[1])).fetchone()
+        if not known:
+            print(f"no item or trade good '{a[1]}'")
+            print("  define it first: wa api forge define --table items --data '{...}' --why '...'")
+            print("  or list what exists: wa api lookup " + a[1])
+            sys.exit(1)
         q("INSERT INTO inventory VALUES(?,?,?) ON CONFLICT(item) DO UPDATE SET qty=excluded.qty,note=excluded.note",
           (a[1], a[2], " ".join(a[3:]))); con.commit(); print("inventory updated")
     elif k == "drop":
