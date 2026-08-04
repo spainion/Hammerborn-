@@ -272,16 +272,32 @@ INSERT INTO "city_services" VALUES('Sky-hold','berth','expensive',1.5,'-');
 INSERT INTO "city_services" VALUES('Sky-hold','law','dock-law, immediate',1.0,'The harbourmaster''s ruling is final.');
 INSERT INTO "city_services" VALUES('Drift-village','repair','improvised',0.8,'Someone''s cousin has a torch.');
 INSERT INTO "city_services" VALUES('Drift-village','water','scarce',1.6,'They are selling what they cannot spare.');
+INSERT INTO "city_services" VALUES('convoy city','berth','wherever a family will have you',0.7,'You are not renting space. You are being taken in, and it is remembered.');
+INSERT INTO "city_services" VALUES('convoy city','repair','every rig its own, and every neighbour helping',0.8,'Nothing is bought that can be owed instead.');
+INSERT INTO "city_services" VALUES('convoy city','medical','a midwife and whoever has done it before',1.1,'Good hands, no surgery, no anaesthetic worth the name.');
+INSERT INTO "city_services" VALUES('convoy city','law','the Moot, weighted by stored fuel',1.0,'A stranger has no weight in it at all.');
+INSERT INTO "city_services" VALUES('seasonal market','berth','metered by the night, and rising',1.6,'The Licence Bench sets it and the Bench is not shy.');
+INSERT INTO "city_services" VALUES('seasonal market','repair','stallwrights; good, quick, and uninsured',1.0,'Fine work on small things. Nothing structural.');
+INSERT INTO "city_services" VALUES('seasonal market','medical','kitchen medicine, and a surgeon in season',1.2,'Ask for the Kettle Line first. They will not charge you.');
+INSERT INTO "city_services" VALUES('seasonal market','law','merchant court, contracts and seizures',1.3,'Justice is available. It is priced.');
+INSERT INTO "city_services" VALUES('anchor town','berth','tied to the tower, out of the wind',0.9,'Assigned by the Cable Court, not sold.');
+INSERT INTO "city_services" VALUES('anchor town','repair','cable-grade work, and slow',1.1,'They will do it properly or refuse it.');
+INSERT INTO "city_services" VALUES('anchor town','medical','a real infirmary, communally kept',0.8,'Payment is a hand of labour if you have no Omega.');
+INSERT INTO "city_services" VALUES('anchor town','law','open testimony, then a closed engineering vote',1.0,'The deed you cannot show is the case you cannot win.');
+INSERT INTO "city_services" VALUES('Borer-city','berth','sealed lock, and a wait',1.4,'You come in on their pressure schedule or not at all.');
+INSERT INTO "city_services" VALUES('Borer-city','repair','pressure-rated, and expensive',1.5,'The only people who can weld something that will hold under ash.');
+INSERT INTO "city_services" VALUES('Borer-city','medical','decompression and crush injury, nothing else',1.3,'They are very good at the two things that happen down here.');
+INSERT INTO "city_services" VALUES('Borer-city','law','the surfacing schedule is the law',1.0,'Every dispute waits until they come up. Most stop mattering.');
 CREATE TABLE city_state(
   city TEXT PRIMARY KEY, region TEXT, course TEXT, speed_kph REAL, hunger INTEGER,
-  hunting TEXT, days_to_contact TEXT, note TEXT);
-INSERT INTO "city_state" VALUES('Cragmaw','ashflats','south-southwest, bending',11.0,4,'Tallow Run (consumed)','0 - present','Course has bent south. Something is drawing it, and the Chartists have not said what.');
-INSERT INTO "city_state" VALUES('Gutterlight','ashflats','east along the Meridian',14.0,1,NULL,'3 days','Running ahead of Cragmaw''s line, as it always does.');
-INSERT INTO "city_state" VALUES('Ironhaven','brass_meridian','the circuit',9.0,2,NULL,'11 days','On schedule, as the Guild insists.');
-INSERT INTO "city_state" VALUES('The Auger','ashflats','submerged, heading north',2.0,1,NULL,'unknown','Under the ash. Surfaces twice a year.');
-INSERT INTO "city_state" VALUES('The Many Mile','ashflats','east by scattered family vote',18.0,28,'fuel and marriages','6 days to Gutterlight','Its lead rig changes weekly.');
-INSERT INTO "city_state" VALUES('Siltmarket','stillfields','north along hardened ash',6.0,41,'water and stall fees','seasonal','Soft ground can strand the whole market.');
-INSERT INTO "city_state" VALUES('Loomspire','scar','toward Anchor Four',4.0,19,'cable grease and grain','11 days to Anchor Four','One severed cable can change an election.');
+  hunting TEXT, days_to_contact TEXT, note TEXT, appetite INTEGER DEFAULT 10);
+INSERT INTO "city_state" VALUES('Cragmaw','ashflats','south-southwest, bending',11.0,4,'Tallow Run (consumed)','0 - present','Course has bent south. Something is drawing it, and the Chartists have not said what.',34);
+INSERT INTO "city_state" VALUES('Gutterlight','ashflats','east along the Meridian',14.0,1,NULL,'3 days','Running ahead of Cragmaw''s line, as it always does.',8);
+INSERT INTO "city_state" VALUES('Ironhaven','brass_meridian','the circuit',9.0,2,NULL,'11 days','On schedule, as the Guild insists.',6);
+INSERT INTO "city_state" VALUES('The Auger','ashflats','submerged, heading north',2.0,1,NULL,'unknown','Under the ash. Surfaces twice a year.',4);
+INSERT INTO "city_state" VALUES('The Many Mile','ashflats','east by scattered family vote',18.0,28,'fuel and marriages','6 days to Gutterlight','Its lead rig changes weekly.',22);
+INSERT INTO "city_state" VALUES('Siltmarket','stillfields','north along hardened ash',6.0,41,'water and stall fees','seasonal','Soft ground can strand the whole market.',30);
+INSERT INTO "city_state" VALUES('Loomspire','scar','toward Anchor Four',4.0,19,'cable grease and grain','11 days to Anchor Four','One severed cable can change an election.',16);
 CREATE TABLE clan_state(
   clan TEXT PRIMARY KEY, strength INTEGER, morale INTEGER, pursuit_distance TEXT,
   knows_face INTEGER DEFAULT 0, losses INTEGER DEFAULT 0, note TEXT);
@@ -569,6 +585,19 @@ INSERT INTO "contracts" VALUES('vein_survey','Deepdelve factor','ashflats','guil
 INSERT INTO "contracts" VALUES('engine_berth','Kestrel''s Gape','kestrels_gape','none','12/shift + berth','low','Steady engine work. No papers checked. A place to disappear into.','open');
 INSERT INTO "contracts" VALUES('pilgrim_escort','Rooted preacher','stillfields','rooted','150 + their gratitude','high','Escort pilgrims into the Stillfields hunting Rootstead. Bring them back.','open');
 INSERT INTO "contracts" VALUES('relic_lift','Anonymous','sunken_ophir','undersea','800','lethal','Enter the breached dome. Retrieve a sealed case. Ask nothing about the contents.','open');
+CREATE TABLE combatants(
+  id TEXT PRIMARY KEY,
+  enemy TEXT NOT NULL,
+  name TEXT NOT NULL,
+  side TEXT NOT NULL DEFAULT 'enemy' CHECK(side IN ('enemy','ally')),
+  hp INTEGER NOT NULL CHECK(hp>=0),
+  hp_max INTEGER NOT NULL CHECK(hp_max>0),
+  armour INTEGER NOT NULL DEFAULT 0,
+  morale INTEGER NOT NULL DEFAULT 10,
+  leader INTEGER NOT NULL DEFAULT 0 CHECK(leader IN (0,1)),
+  state TEXT NOT NULL DEFAULT 'standing' CHECK(state IN ('standing','down','fled')),
+  note TEXT NOT NULL DEFAULT '',
+  day_joined INTEGER NOT NULL DEFAULT 1);
 CREATE TABLE cover_state(
   who TEXT PRIMARY KEY, cover TEXT, quality TEXT, integrity INTEGER DEFAULT 3, note TEXT);
 CREATE TABLE cover_types(
@@ -1139,6 +1168,18 @@ INSERT INTO "markets" VALUES('ironhaven','revolver','common',1.1,'Guild-proofed 
 INSERT INTO "markets" VALUES('ironhaven','rifle','common',1.1,'Licence required');
 INSERT INTO "markets" VALUES('saltmother','pressure_pearl','common',1.0,'The only reliable source');
 INSERT INTO "markets" VALUES('saltmother','skute','rare',1.2,'Smugglers'' boats, sold quietly');
+INSERT INTO "markets" VALUES('siltmarket','rebreather_filter','plentiful',1.1,'Every third stall, and the Licence Bench takes a cut of each.');
+INSERT INTO "markets" VALUES('siltmarket','meal','plentiful',0.8,'The Kettle Line will feed you for nothing; the stalls would rather you did not know.');
+INSERT INTO "markets" VALUES('siltmarket','slug_round','common',1.0,'Sold openly. Berth fees are the thing worth fighting over here.');
+INSERT INTO "markets" VALUES('siltmarket','berth_night','common',1.6,'Winter rates, and the Bench is arguing about raising them again.');
+INSERT INTO "markets" VALUES('siltmarket','ashlands_chart','scarce',1.5,'Under a counter, from a woman who does not admit to drawing them.');
+INSERT INTO "markets" VALUES('the many mile','rebreather_filter','common',1.2,'Family rigs sell to family rigs; a stranger pays the difference.');
+INSERT INTO "markets" VALUES('the many mile','aether_cell','scarce',1.5,'Fuel is what the Fuel Moot is for. Nothing here is only a purchase.');
+INSERT INTO "markets" VALUES('the many mile','meal','plentiful',0.9,'Eaten at somebody''s tailgate, and you will be asked whose rig you came in on.');
+INSERT INTO "markets" VALUES('the many mile','dust_crawler','scarce',1.3,'Sold with its history, whether you want it or not.');
+INSERT INTO "markets" VALUES('loomspire','rebreather_filter','common',1.0,'Cable crews buy them by the crate; ask at the tower foot.');
+INSERT INTO "markets" VALUES('loomspire','meal','common',1.0,'Communal kitchens. Payment is expected, and nobody will name a price.');
+INSERT INTO "markets" VALUES('loomspire','revolver','scarce',1.4,'The Cable Court would rather you did not, and will not stop you.');
 CREATE TABLE materials(
   id TEXT PRIMARY KEY, name TEXT, composition TEXT, properties TEXT,
   production TEXT, limits TEXT, discovered TEXT, omega TEXT);
@@ -1787,6 +1828,11 @@ INSERT INTO "prices" VALUES('wage_rigger','6');
 INSERT INTO "prices" VALUES('wage_courier_run','10');
 INSERT INTO "prices" VALUES('wage_engineer','12+');
 INSERT INTO "prices" VALUES('pressure_pearl','50');
+INSERT INTO "prices" VALUES('aether_cell','50');
+INSERT INTO "prices" VALUES('ashlands_chart','50-200');
+INSERT INTO "prices" VALUES('dust_crawler','300-700');
+INSERT INTO "prices" VALUES('skute','120');
+INSERT INTO "prices" VALUES('aether_skiff','1400');
 CREATE TABLE progression(
   level INTEGER PRIMARY KEY, xp_needed INTEGER, benefit TEXT);
 INSERT INTO "progression" VALUES(1,0,'Starting character.');
@@ -2421,6 +2467,7 @@ INSERT INTO "wounds" VALUES('shin_break','shin','any','moderate',1,'Bone through
 INSERT INTO "wounds" VALUES('foot_crush','foot','any','moderate',1,'Every step is a decision','-2 all movement','Bind and stay off it','Rot if you keep walking on it');
 CREATE UNIQUE INDEX effects_unique ON effects(source_type,source_id,applies_to,IFNULL(context,''));
 CREATE UNIQUE INDEX hit_distribution_key ON hit_distribution(aim, lo);
+CREATE INDEX idx_combatants_state ON combatants(state);
 CREATE INDEX idx_action_history_skill_day
   ON action_history(skill, day, id);
 CREATE INDEX idx_property_owner ON properties(owner_type,owner_id);

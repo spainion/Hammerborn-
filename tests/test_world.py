@@ -3187,6 +3187,207 @@ def test_a_fresh_build_reproduces_the_committed_campaign_state():
     assert not differing, f"the dump and the database disagree: {differing}"
 
 
+def test_a_fight_knows_who_is_still_standing():
+    """`shoot` resolved wounds against a target with no sheet, so hit points, armour,
+    morale and tactics were decoration and the game master tracked the fight in prose."""
+    with _Scratch() as s:
+        s.sql("UPDATE save SET value='300' WHERE key='hp'")
+        empty, code = s.api("foe")
+        assert code == 0 and not empty["fighters"], empty
+        band, code = s.api("foe", "--add", "clan_reaver", "--count", "3", "--leader")
+        assert code == 0 and len(band["fighters"]) == 3, band
+        assert band["standing"] == 3 and not band["morale_broken"], band
+        leader = [f for f in band["fighters"] if f["leader"]][0]
+        assert leader["hp"] == leader["hp_max"] == 16, leader
+        # outnumbering is the same arithmetic `group` reports, read off who is actually up
+        assert band["defence_modifier"] == s.api("group", "--enemies", "3")[0]["defence_modifier"]
+
+        hurt, code = s.api("foe", "--damage", "10", "--to", leader["id"])
+        assert code == 0 and hurt["hit"]["hp_after"] == 6, hurt
+        assert "at_half_strength" in hurt["hit"], "the tactics that say when a band runs never fired"
+        assert not hurt["morale_broken"], "a wounded leader is not a broken band"
+
+        down, _ = s.api("foe", "--damage", "99", "--to", leader["id"])
+        assert down["hit"]["state"] == "down" and down["hit"]["hp_after"] == 0, down
+        assert down["leader_down"] and down["morale_broken"], down
+        assert down["standing"] == 2, down
+
+        cleared, _ = s.api("foe", "--clear")
+        assert cleared["cleared"] == 3, cleared
+        assert not s.api("foe")[0]["fighters"]
+
+
+def test_a_shot_spends_its_own_damage_on_the_one_it_hit():
+    """The engine rolled the damage and knows what the armour stopped; naming who was
+    shot is the whole of it, and the game master never re-enters the number."""
+    with _Scratch() as s:
+        s.sql("UPDATE save SET value='300' WHERE key='hp'")
+        s.sql("UPDATE save SET value='90' WHERE key='sanity'")
+        s.sql("DELETE FROM active_conditions")
+        s.api("foe", "--add", "gleaner", "--name", "the sorter")
+        foe_id = s.api("foe")[0]["fighters"][0]["id"]
+        for _ in range(40):
+            preview, code = s.api("shoot", "--weapon", "slug_rifle", "--distance", "10",
+                                  "--at", foe_id)
+            assert code == 0, preview
+            if preview.get("outcome") != "hit":
+                continue
+            effect = preview["target_effect"]
+            assert effect["applied"] is False, "a preview must not spend damage"
+            assert effect["damage"] == preview["trauma"]["tissue_damage"], effect
+            assert int(s.sql("SELECT hp FROM combatants WHERE id=?", (foe_id,))[0][0]) \
+                == effect["hp_before"], "the preview wrote to the sheet"
+            break
+        else:
+            raise AssertionError("no shot ever landed, so nothing was tested")
+
+        before = int(s.sql("SELECT hp FROM combatants WHERE id=?", (foe_id,))[0][0])
+        for _ in range(40):
+            shot, _ = s.api("shoot", "--weapon", "slug_rifle", "--distance", "10",
+                            "--at", foe_id, "--commit")
+            if shot.get("outcome") != "hit":
+                continue
+            effect = shot["target_effect"]
+            assert effect["applied"] is True, effect
+            now = int(s.sql("SELECT hp FROM combatants WHERE id=?", (foe_id,))[0][0])
+            assert now == effect["hp_after"] == max(0, before - effect["damage"]), (effect, now)
+            break
+        else:
+            raise AssertionError("no committed shot ever landed")
+
+
+def test_a_shift_can_actually_be_worked():
+    """`work` listed a bellows shift's skill, DC, pay, hours and risk and gave no way to
+    take it, so the whole ordinary economy was reading material."""
+    with _Scratch() as s:
+        s.sql("UPDATE save SET value='120' WHERE key='hp'")
+        s.sql("DELETE FROM active_conditions")
+        catalogue, code = s.api("work")
+        assert code == 0 and catalogue["count"] > 0 and "take" in catalogue
+
+        omega_before = int(s.save("omega"))
+        preview, code = s.api("work", "--take", "bellows")
+        assert code == 0 and preview["work"]["id"] == "bellows", preview
+        assert preview["total"] == preview["die"] + preview["modifier_total"], preview
+        assert sum(p["value"] for p in preview["breakdown"]) == preview["modifier_total"]
+        assert preview["hours"] == 10.0 and preview["committed"] is False
+        assert int(s.save("omega")) == omega_before, "a preview paid the character"
+
+        awake_before = float(s.save("hours_awake"))
+        worked, code = s.api("work", "--take", "bellows", "--commit")
+        assert code == 0 and worked["committed"], worked
+        assert worked["progression"]["committed"], "a worked shift is practice"
+        # the hours are the point of a shift and they cost what any other hours cost
+        assert float(s.save("hours_awake")) == awake_before + 10.0, s.save("hours_awake")
+        earned = worked["pay"]["earned"]
+        assert int(s.save("omega")) == omega_before + earned, (omega_before, earned)
+        if worked["outcome"] in ("success", "critical"):
+            assert earned > 0, worked["pay"]
+        else:
+            assert earned == 0, "a shift that goes wrong does not pay"
+            # a low-risk shift going wrong is a setback, not an injury; only a consequence
+            # the risk column made bodily hands the game master a wound to resolve
+            consequence = worked["consequence"]
+            assert consequence["severity"] in ("none", "setback", "serious", "potentially_fatal")
+            if consequence["level"] >= 2:
+                assert consequence["required_followup"], consequence
+
+
+def test_a_corpse_does_not_clock_on():
+    with _Scratch() as s:
+        s.sql("UPDATE save SET value='0' WHERE key='hp'")
+        refused, code = s.api("work", "--take", "bellows", "--commit")
+        assert code == 1 and not refused["ok"] and "zero hit points" in refused["error"]
+        listed, code = s.api("work")
+        assert code == 0 and listed["ok"], "the catalogue must stay readable"
+
+
+def test_every_household_can_act_and_none_is_told_it_moved_when_it_did_not():
+    """Who acted and what happened to them were both `day % k`, so the two aliased: the
+    Drail family, one adult and three dependents at pressure 73, was the most desperate
+    household in the world and could never act on any day of any campaign."""
+    with _Scratch() as s:
+        s.sql("UPDATE save SET value='400' WHERE key='hp'")
+        s.sql("DELETE FROM active_conditions")
+        start = {r[0]: r[1] for r in s.sql("SELECT surname,pressure FROM households")}
+        moved, false_reports = set(), []
+        for _ in range(12):
+            s.sql("UPDATE save SET value='400' WHERE key='hp'")
+            d, code = s.api("elapse", "--hours", "120", "--commit")
+            assert code == 0, d
+            for event in d["society_events"]:
+                moved.add(event["actor"])
+                m = re.search(r"(\d+) -> (\d+)", event["consequence"])
+                if m and m.group(1) == m.group(2):
+                    false_reports.append(event)
+        assert not false_reports, f"reported a change that did not happen: {false_reports[:2]}"
+        end = {r[0]: r[1] for r in s.sql("SELECT surname,pressure FROM households")}
+        still = sorted(k for k in start if start[k] == end[k])
+        assert not still, f"households that never moved in sixty days: {still}"
+        for surname in start:
+            assert surname in moved, f"{surname} never appeared in society_events"
+
+
+def test_a_person_keeps_what_was_written_about_them():
+    """A week of elapsed time replaced authored characterisation with a template, and
+    every later week replaced the previous replacement."""
+    with _Scratch() as s:
+        s.sql("UPDATE save SET value='400' WHERE key='hp'")
+        s.sql("DELETE FROM active_conditions")
+        authored = {r[0]: r[1] for r in s.sql("SELECT npc,insight FROM npc_development")}
+        assert authored, "nothing to test"
+        for _ in range(10):
+            s.sql("UPDATE save SET value='400' WHERE key='hp'")
+            s.api("elapse", "--hours", "168", "--commit")
+        grown = {r[0]: r[1] for r in s.sql("SELECT npc,insight FROM npc_development")}
+        for npc, original in authored.items():
+            assert grown[npc].startswith(original), \
+                f"{npc}'s authored insight was destroyed: {grown[npc][:90]}"
+            parts = grown[npc].split(" | ")
+            assert len(parts) == len(set(parts)), f"{npc} concluded the same thing twice"
+            assert len(parts) <= 4, f"{npc} is carrying {len(parts)} sentences into a brief"
+
+
+def test_a_city_hunger_moves_and_returns_to_what_the_city_is():
+    """Nothing ever wrote this number, and both households and political bodies read it."""
+    with _Scratch() as s:
+        s.sql("UPDATE save SET value='400' WHERE key='hp'")
+        s.sql("DELETE FROM active_conditions")
+        appetites = {r[0]: r[1] for r in s.sql("SELECT city,appetite FROM city_state")}
+        assert all(v is not None for v in appetites.values()), appetites
+        for _ in range(24):
+            s.sql("UPDATE save SET value='400' WHERE key='hp'")
+            s.api("elapse", "--hours", "240", "--commit")
+        settled = {r[0]: r[1] for r in s.sql("SELECT city,hunger FROM city_state")}
+        for city, hunger in settled.items():
+            assert hunger == appetites[city], \
+                f"{city} settled at {hunger}, not its appetite {appetites[city]}"
+        # a hunt that completes is over, and does not resolve as a fresh arrival forever
+        for city, hunting in s.sql("SELECT city,hunting FROM city_state WHERE hunting IS NOT NULL"):
+            contact = s.sql("SELECT days_to_contact FROM city_state WHERE city=?", (city,))[0][0]
+            if re.match(r"\s*0\s*days?\b", contact or ""):
+                assert "consumed" in hunting.lower(), f"{city} is permanently arriving: {hunting}"
+
+
+def test_every_place_with_a_society_can_be_shopped_in():
+    """Siltmarket's whole identity is being a market; it had nothing for sale, and the
+    JSON API never read the markets table at all."""
+    con = __import__("sqlite3").connect(os.path.join(ROOT, "db", "wandering_age.db"))
+    places = {r[0] for r in con.execute("SELECT DISTINCT place FROM households")}
+    places |= {r[0] for r in con.execute("SELECT DISTINCT place FROM businesses")}
+    priced = {r[0] for r in con.execute("SELECT key FROM prices")}
+    con.close()
+    for place in sorted(places):
+        d, code = _api("city", place)
+        assert code == 0 and d["ok"], d
+        assert d["market"], f"{place} has a society and nothing for sale"
+        assert d["services"], f"{place} has a society and offers a traveller no service"
+        for stall in d["market"]:
+            assert stall["item"] in priced, \
+                f"{place} sells {stall['item']} at x{stall['price_mod']} of no stated price"
+            assert stall["standard_price"], stall
+
+
 def _campaign_state():
     """Every save key of the shipped campaign, so a test that plays on it is caught."""
     con = connect()

@@ -481,6 +481,7 @@ wa api fauna --name flats         what lives there, and how it adapted
 wa api trade --good charts        price, legality, perishability, routes and margins
 wa api salvage --source wreck_ground    what is actually in a wreck
 wa api work                       the jobs and crafting that fill ordinary days
+wa api work --take bellows --commit     work the shift: its check, its hours, its pay
 ```
 
 Nothing in the fauna table is a monster. Each entry states its adaptation, and each
@@ -490,6 +491,20 @@ filter cartridges silently, not because it bites.
 
 Use `work` and `salvage` when a session needs a scene that is not a crisis. Most NPCs are
 met at a bellows shift or over a wreck, not in a firefight.
+
+A shift is something the character does, not something they read about. `--take` resolves
+the row's own skill at its own DC — taking `--situation`, `--mods` and `--adhoc` like every
+other check — passes its stated hours through the same path as `elapse`, trains the skill,
+and pays what the row says. A shift that goes wrong pays nothing and returns a consequence
+scaled by the job's `risk`; where that consequence is bodily, resolve it through `wound`
+rather than describing an injury.
+
+**The ordinary world has a driver.** A city's `hunger` is what its households and its
+political bodies both respond to, and it moves: a city pursuing something grows hungrier,
+one that reaches what it hunts feeds, and between hunts each returns to the appetite its
+own nature gives it. A family's pressure converges on what its mouths-per-earner and its
+city's hunger actually justify. Nothing reports a change that did not happen, so a world
+that has settled goes quiet — and starts again the moment a hunt does.
 
 ## Travel, cover and discovery
 
@@ -543,12 +558,32 @@ you remember it.
 
 ```bash
 wa api group --enemies 4 --allies 1 --morale 18   # outnumbering, focus fire, when they break
+wa api foe --add clan_reaver --count 3 --leader   # put the opposition on the table
+wa api foe                                        # who is still standing, and has the band broken
 wa api flight --maneuver dive --speed 4           # altitude bands, manoeuvres, consequences
 wa api flight --fall 25                           # the long drop, by height
 wa api rig                                         # fuel, water, damage, upgrades
 wa api party                                       # companions, and clan strength and memory
 wa api city Cragmaw                                # course, hunger, districts, services
 ```
+
+**The people the player is fighting have hit points.** `enemies` always said a clan reaver
+has sixteen of them and flees at half strength; nothing held the hit points of *this*
+reaver, so `shoot` resolved a wound against a target with no sheet. `foe` holds them.
+Add the opposition, then name who was shot and the engine spends the damage it already
+rolled:
+
+```bash
+wa api foe --add clan_reaver --count 3 --leader
+wa api shoot --weapon slug_rifle --distance 20 --at clan_reaver_1 --commit
+wa api foe --damage 6 --to clan_reaver_2      # when something other than a shot hurt them
+wa api foe --flee clan_reaver_3               # they leave; --clear ends the fight
+```
+
+Every response carries the band: who is standing, how many are lost, whether the leader is
+down, and whether morale has broken. At half strength the enemy's own `tactics` line comes
+back — most bands in this world run rather than die, and that sentence is where it says so.
+`--at` on a preview reports what the shot would cost and writes nothing.
 
 Being outnumbered four to one is −5 to defend; each ally is worth +1 up to +3. Groups
 check morale when they lose a third of their strength or their leader, and most fights end

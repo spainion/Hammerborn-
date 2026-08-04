@@ -315,6 +315,141 @@ for cover in [c for c in covers if c["integrity"] > 0][:4]:
     check(f"{cover['id']}: fails on the hit its own degrade rule predicts",
           hits == promised, f"'{cover['degrades']}' (one per {rate}) promised {promised}, took {hits}")
 
+# ---------------------------------------------------------------- 9. the ordinary world
+print("\n[9] the world moves on its own, and reports only what moved")
+db = fresh("society")
+con = sqlite3.connect(db)
+con.execute("DELETE FROM active_conditions")
+con.execute("UPDATE save SET value='400' WHERE key='hp'")
+con.commit()
+appetites = dict(con.execute("SELECT city,appetite FROM city_state"))
+start_pressure = dict(con.execute("SELECT surname,pressure FROM households"))
+authored = dict(con.execute("SELECT npc,insight FROM npc_development"))
+con.close()
+check("every city states the appetite its hunger returns to",
+      all(v is not None for v in appetites.values()), str(appetites))
+moved = set()
+for _ in range(12):
+    con = sqlite3.connect(db)
+    con.execute("UPDATE save SET value='400' WHERE key='hp'")
+    con.execute("DELETE FROM active_conditions")
+    con.commit()
+    con.close()
+    d = api(db, "elapse", "--hours", 240, "--commit")
+    if not d.get("ok") or d.get("dead"):
+        break
+    for event in d.get("society_events", []):
+        moved.add(event["actor"])
+        m = re.search(r"(\d+) -> (\d+)", event.get("consequence", ""))
+        check("a reported change is a change that happened",
+              not (m and m.group(1) == m.group(2)), str(event))
+con = sqlite3.connect(db)
+end_pressure = dict(con.execute("SELECT surname,pressure FROM households"))
+settled = dict(con.execute("SELECT city,hunger FROM city_state"))
+grown = dict(con.execute("SELECT npc,insight FROM npc_development"))
+con.close()
+for surname, was in start_pressure.items():
+    check(f"the {surname} household is able to act at all",
+          end_pressure[surname] != was or surname in moved,
+          f"pressure stayed at {was} and it never appeared in society_events")
+for city, hunger in settled.items():
+    check(f"{city}'s hunger settles at its own appetite, not at a rail",
+          hunger == appetites[city], f"settled at {hunger}, appetite {appetites[city]}")
+for npc, original in authored.items():
+    check(f"{npc} keeps the prose that was written about them",
+          grown[npc].startswith(original), grown[npc][:110])
+    parts = grown[npc].split(" | ")
+    check(f"{npc} does not conclude the same thing twice",
+          len(parts) == len(set(parts)), str(parts))
+
+# ---------------------------------------------------------------- 10. a fight, and a shift
+print("\n[10] a fight knows who is standing, and a shift pays what it says")
+db = fresh("fighting")
+con = sqlite3.connect(db)
+con.execute("UPDATE save SET value='400' WHERE key='hp'")
+con.execute("UPDATE save SET value='90' WHERE key='sanity'")
+con.execute("DELETE FROM active_conditions")
+con.commit()
+con.close()
+band = api(db, "foe", "--add", "clan_reaver", "--count", 3, "--leader")
+check("a band enters the fight at the hit points its own row states",
+      all(f["hp"] == f["hp_max"] for f in band["fighters"]) and len(band["fighters"]) == 3,
+      str(band.get("fighters"))[:160])
+check("outnumbering is the same arithmetic `group` reports",
+      band["defence_modifier"] == api(db, "group", "--enemies", 3)["defence_modifier"],
+      f"{band['defence_modifier']} vs group")
+target = band["fighters"][0]["id"]
+for _ in range(RUNS * 2):
+    before = api(db, "foe")
+    standing = {f["id"]: f["hp"] for f in before["fighters"]}
+    if standing.get(target, 0) <= 0:
+        break
+    shot = api(db, "shoot", "--weapon", "slug_rifle", "--distance", 10, "--at", target, "--commit")
+    if shot.get("outcome") != "hit":
+        continue
+    effect = shot["target_effect"]
+    check("the damage spent is the damage that got through the armour",
+          effect["damage"] == shot["trauma"]["tissue_damage"], str(effect))
+    check("the combatant's hit points fall by exactly that",
+          effect["hp_after"] == max(0, effect["hp_before"] - effect["damage"]), str(effect))
+    after = api(db, "foe")
+    live = {f["id"]: f["hp"] for f in after["fighters"]}
+    check("the sheet holds what the shot reported",
+          live[target] == effect["hp_after"], f"{live[target]} vs {effect}")
+    check("nobody else in the band was touched",
+          all(live[k] == v for k, v in standing.items() if k != target), str(live))
+final = api(db, "foe")
+down = [f for f in final["fighters"] if f["state"] == "down"]
+check("a combatant at zero is down", all(f["hp"] == 0 for f in down), str(down))
+check("morale breaks when the leader does",
+      final["morale_broken"] == (final["leader_down"] or final["enemies_lost"] * 3 >= 3),
+      str({k: final[k] for k in ("enemies_lost", "leader_down", "morale_broken")}))
+
+db = fresh("shift")
+con = sqlite3.connect(db)
+con.execute("UPDATE save SET value='400' WHERE key='hp'")
+con.execute("DELETE FROM active_conditions")
+con.commit()
+con.close()
+for job in [r[0] for r in sqlite3.connect(db).execute("SELECT id FROM work ORDER BY id")]:
+    omega_before = int(save_of(db, "omega"))
+    awake_before = float(save_of(db, "hours_awake"))
+    d = api(db, "work", "--take", job, "--commit")
+    if not d.get("ok"):
+        check(f"work {job} resolves", False, d.get("error", ""))
+        continue
+    check(f"{job}: total = die + modifier_total",
+          d["total"] == d["die"] + d["modifier_total"], str(d)[:140])
+    check(f"{job}: breakdown sums to modifier_total",
+          sum(p["value"] for p in d["breakdown"]) == d["modifier_total"], str(d["breakdown"]))
+    check(f"{job}: the shift's own hours passed",
+          abs(float(save_of(db, "hours_awake")) - (awake_before + d["hours"])) < 0.01,
+          f"{awake_before} + {d['hours']} != {save_of(db, 'hours_awake')}")
+    # a job whose row states no wage - "share of salvage" - must say so rather than
+    # quietly paying nothing for a shift that went well
+    unpriced = not re.search(r"\d", d["work"]["pay"])
+    if unpriced:
+        check(f"{job}: unpaid work says what settles it, rather than paying zero",
+              d["pay"]["earned"] == 0 and ("salvage" in d["pay"]["note"]
+                                           or "bargain" in d["pay"]["note"]),
+              str(d["pay"]))
+    else:
+        check(f"{job}: pay follows the outcome",
+              (d["pay"]["earned"] > 0) == (d["outcome"] in ("success", "critical")),
+              f"{d['outcome']} earned {d['pay']['earned']}")
+    check(f"{job}: the hours are the hours the row states",
+          d["hours"] >= 1.0 and (d["hours"] >= 24 if "day" in d["work"]["duration"]
+                                 or "week" in d["work"]["duration"] else True),
+          f"'{d['work']['duration']}' resolved to {d['hours']}h")
+    check(f"{job}: the purse moved by exactly what was earned",
+          int(save_of(db, "omega")) == omega_before + d["pay"]["earned"],
+          f"{omega_before} + {d['pay']['earned']} != {save_of(db, 'omega')}")
+    con = sqlite3.connect(db)
+    con.execute("UPDATE save SET value='400' WHERE key='hp'")
+    con.execute("DELETE FROM active_conditions")
+    con.commit()
+    con.close()
+
 # ---------------------------------------------------------------- report
 print("\n" + "=" * 62)
 print(f"{len(PASSED) + len(FAIL)} accuracy checks")

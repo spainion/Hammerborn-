@@ -79,6 +79,9 @@ python3 wa api turn --action "I brace and fire" --skill gunplay --dc 14 --commit
 python3 wa api turn --action "I read hull-sign" --skill hull_sign --learn --commit
 python3 wa api progression    # uncapped per-skill experience and action history
 python3 wa api society --place "The Many Mile"  # ownership, families, shops and politics
+python3 wa api foe --add clan_reaver --count 3 --leader   # the opposition, with hit points
+python3 wa api shoot --weapon slug_rifle --at clan_reaver_1 --commit  # spends its own damage
+python3 wa api work --take bellows --commit    # a shift: its check, its hours, its pay
 python3 wa api property --id prop_mile_rig17    # inspect a specific legal/material claim
 python3 wa api act --act kill_stranger --commit
 python3 wa context            # ~4k-token briefing pack for a context window
@@ -93,10 +96,21 @@ action. Add `--learn --commit` to adopt it explicitly during that same turn: the
 records provenance and creates rank, experience, and action-history integration
 atomically. Typos are never learned unless the caller asks.
 
-The world continues between player scenes. Committed time advances generate persisted
-political, household, and intellectual-development events. Cities expose property claims,
+The world continues between player scenes, and its motion has a cause. A city's hunger
+rises while it pursues, falls when it reaches what it hunts, and otherwise returns to the
+appetite its own nature gives it; households converge on the pressure their mouths-per-
+earner and their city's hunger actually justify; civic bodies gain or lose consent with the
+material conditions they govern. Nothing is reported that did not happen, so a world that
+has settled goes quiet and starts again when a hunt does. Cities expose property claims,
 families and children, businesses, civic bodies, factions and subgroups through `society`;
 ownership transfers are previewable and require an explicit legal or coercive basis.
+
+Combat has two sides. `foe` holds the people the player is fighting — their hit points off
+the `enemies` table, their armour, their morale, and whether the band has broken — so
+`shoot --at <foe>` spends the damage it already rolled instead of handing a game master a
+number to track in prose. The ordinary economy is playable too: `work --take` resolves a
+job's own skill at its own DC, passes its stated hours, trains the skill, and pays what the
+row says, or explains what settles a job paid in a share of salvage rather than a wage.
 
 ## The command line
 
@@ -244,7 +258,7 @@ so a newly invented act is immediately weighed against every culture's teaching.
 ```bash
 python3 wa verify               # every step of .github/workflows/ci.yml, run locally
 python3 wa invariants           # property-based: ~1700 randomized calls against 14 invariants
-python3 wa accuracy             # does every number the engine reports add up? ~600 checks
+python3 wa accuracy             # does every number the engine reports add up? ~860 checks
 python3 wa playtest             # 10 full scenarios played end to end
 python3 wa gaps                 # can each domain actually be played?
 python3 wa smoke                # ~300 command paths, valid and hostile
@@ -295,8 +309,11 @@ that a roll's breakdown sums to the modifier it reports, that the wound belongs 
 structure struck and to the weapon that struck it, that damage lies inside the dice, that
 a resolved act is the product of the factors printed beside it, that `elapse` charges what
 it says it charged, that the survival penalty is the worst track and not their sum, and
-that cover fails on the hit its own degrade rule predicts. A failure there means a game
-master reading the response would be told something untrue.
+that cover fails on the hit its own degrade rule predicts, that a combatant's hit points
+fall by exactly the damage a shot got through their armour, that a shift's stated hours
+actually pass and its stated pay actually arrives, and that no household is ever told its
+pressure moved when it did not. A failure there means a game master reading the response
+would be told something untrue.
 
 ---
 

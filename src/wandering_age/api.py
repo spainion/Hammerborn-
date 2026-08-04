@@ -1367,68 +1367,192 @@ def cmd_sleep(con, a):
     out(res)
 
 
+HUNT_DAYS_PER_HUNGER = 3   # days of pursuit that put another point on the appetite
+FED_HUNGER = 2             # what a city's hunger falls to the day it reaches what it hunts
+
+
+def _advance_city_hunger(con, day: int, pulses: list) -> dict:
+    """Move each city's hunger, and return what every place's hunger now is.
+
+    Nothing moved this number. Households and political bodies both read it and both
+    drifted on `day % k` instead, because the one real driver in the model was a
+    constant. A city that is hunting something is spending to pursue it, and gets
+    hungrier; one that has reached its prey feeds; one that hunts nothing settles.
+    """
+    hunger_by_place = {}
+    for city in rows(con, "SELECT * FROM city_state ORDER BY city"):
+        was = hunger = int(city["hunger"] or 0)
+        appetite = int(city["appetite"] if city["appetite"] is not None else 10)
+        contact, hunting, remaining = city["days_to_contact"], city["hunting"], None
+        # "6 days to Gutterlight" counts down and keeps its own sentence; "seasonal",
+        # "unknown" and "0 - present" name no countdown and are left exactly as written
+        match = re.match(r"\s*(\d+)\s*(day|days)?\b(.*)", contact or "")
+        if match and match.group(2):
+            remaining = int(match.group(1))
+        # A hunt marked consumed is over, whatever the field still says it was for. A hunt
+        # with no countdown - "seasonal", "unknown" - is not closing on anything the
+        # engine can see, so it must not accumulate: Siltmarket hunts "water and stall
+        # fees" forever, and pursuing that forever drove its hunger to 100, its households
+        # to breaking point and its Licence Bench to zero legitimacy, permanently.
+        consumed = "consumed" in (hunting or "").lower()
+        closing = bool(hunting) and not consumed and remaining is not None
+        if closing and remaining == 0:
+            hunger = FED_HUNGER
+            # the hunt is finished, and a finished hunt must stop resolving as an arrival
+            # on every later day, or the city stays newly fed for the rest of the campaign
+            hunting = f"{hunting} (consumed)"
+            _pulse(con, pulses, day=day, place=city["city"], domain="city",
+                   actor=city["city"], action=f"reaches what it was hunting: {city['hunting']}",
+                   consequence=f"hunger {was} -> {hunger}")
+        elif day % HUNT_DAYS_PER_HUNGER == 0:
+            # pursuit costs, and between hunts a city returns to the need its own nature
+            # gives it rather than to nothing. Without this the whole ordinary world ran
+            # down to zero hunger, full legitimacy, and silence.
+            hunger = (min(100, hunger + 1) if closing
+                      else hunger + (1 if hunger < appetite else -1 if hunger > appetite else 0))
+        if closing and remaining > 0:
+            remaining -= 1
+            contact = f"{remaining} {'day' if remaining == 1 else 'days'}{match.group(3)}"
+        if (hunger, contact, hunting) != (was, city["days_to_contact"], city["hunting"]):
+            con.execute("UPDATE city_state SET hunger=?, days_to_contact=?, hunting=? WHERE city=?",
+                        (hunger, contact, hunting, city["city"]))
+        hunger_by_place[city["city"]] = hunger
+    return hunger_by_place
+
+
+def _household_strain(household, hunger: int) -> int:
+    """The pressure this family's own circumstances justify, on the 0-100 scale.
+
+    Mouths per earner and the price of food in this city, which is what `hunger` is. A
+    lone scavenger with three dependents is under strain in the best-fed city in the
+    world; four adults with three children in a fed one are not.
+    """
+    adults = max(1, int(household["adults"] or 1))
+    load = (int(household["children"] or 0) + int(household["dependents"] or 0)) / adults
+    return max(0, min(100, round(hunger + 12 * load)))
+
+
+def _pulse(con, pulses, *, day, place, domain, actor, action, consequence):
+    con.execute("INSERT INTO world_pulses(day,place,domain,actor,action,consequence) "
+                "VALUES(?,?,?,?,?,?)", (day, place, domain, actor, action, consequence))
+    pulses.append({"day": day, "place": place, "domain": domain, "actor": actor,
+                   "action": action, "consequence": consequence})
+
+
 def _advance_society(con, start_day: int, end_day: int) -> list[dict]:
-    """Let households, institutions, shops and named people act while time passes."""
+    """Let households, institutions, shops and named people act while time passes.
+
+    Three things were wrong here and all three came from the same habit — deciding who
+    acts and what happens to them from `day % k` rather than from anything true about
+    them. The selector and the rule aliased, so two of the four households could never
+    act on any day of any campaign: the Drail family, one adult and three dependents at
+    pressure 73, was the most desperate in the world and frozen there forever. Values
+    clamped at 0 and 100 still reported movement, so a body pinned at full legitimacy
+    announced that it had won consent every third day for the rest of the campaign. And
+    the drift had no driver at all, because nothing ever moved a city's hunger.
+
+    Now everyone is evaluated every day, each moves toward what its own circumstances
+    justify, hunger moves with the hunt that causes it, and nothing is reported unless it
+    actually happened. A world that has settled goes quiet, which is the honest thing for
+    a world that has settled to do.
+    """
     pulses = []
     for day in range(start_day + 1, end_day + 1):
-        cities = rows(con, "SELECT city,hunger FROM city_state ORDER BY city")
-        hunger_by_place = {r["city"]: int(r["hunger"] or 0) for r in cities}
-        bodies = rows(con, "SELECT * FROM political_bodies ORDER BY id")
-        if bodies:
-            body = bodies[day % len(bodies)]
+        hunger_by_place = _advance_city_hunger(con, day, pulses)
+
+        for body in rows(con, "SELECT * FROM political_bodies ORDER BY id"):
             hunger = hunger_by_place.get(body["place"], 30)
-            delta = -1 if hunger >= 50 else 1 if day % 3 == 0 else 0
-            legitimacy = max(0, min(100, int(body["legitimacy"]) + delta))
+            # consent is withdrawn by a hungry city and granted by a fed one; in between,
+            # a body holds what it has, and holding is not news
+            delta = -1 if hunger >= 40 else 1 if hunger <= 10 else 0
+            was = int(body["legitimacy"])
+            legitimacy = max(0, min(100, was + delta))
+            if legitimacy == was:
+                continue
             con.execute("UPDATE political_bodies SET legitimacy=? WHERE id=?",
                         (legitimacy, body["id"]))
-            action = ("loses public trust under material pressure" if delta < 0 else
-                      "wins a narrow measure of consent" if delta > 0 else
-                      "holds its coalition together without gaining ground")
-            consequence = f"legitimacy {body['legitimacy']} -> {legitimacy}; agenda: {body['agenda']}"
-            con.execute("INSERT INTO world_pulses(day,place,domain,actor,action,consequence) "
-                        "VALUES(?,?,?,?,?,?)",
-                        (day, body["place"], "politics", body["name"], action, consequence))
-            pulses.append({"day": day, "place": body["place"], "domain": "politics",
-                           "actor": body["name"], "action": action, "consequence": consequence})
+            _pulse(con, pulses, day=day, place=body["place"], domain="politics",
+                   actor=body["name"],
+                   action=("loses public trust under material pressure" if delta < 0
+                           else "wins a narrow measure of consent"),
+                   consequence=f"legitimacy {was} -> {legitimacy}; agenda: {body['agenda']}")
 
-        households = rows(con, "SELECT * FROM households ORDER BY id")
-        if households:
-            household = households[(day * 3) % len(households)]
+        for household in rows(con, "SELECT * FROM households ORDER BY id"):
             hunger = hunger_by_place.get(household["place"], 30)
-            pressure_delta = 1 if hunger >= 40 else -1 if day % 2 == 0 else 0
-            pressure = max(0, min(100, int(household["pressure"]) + pressure_delta))
+            was = int(household["pressure"])
+            strain = _household_strain(household, hunger)
+            # a family closes the gap between what it is under and what it can carry, a
+            # point at a time; there is no day of the week on which this is not true
+            delta = 1 if strain > was else -1 if strain < was else 0
+            if not delta:
+                continue
+            pressure = max(0, min(100, was + delta))
             con.execute("UPDATE households SET pressure=? WHERE id=?",
                         (pressure, household["id"]))
-            if pressure_delta:
-                action = ("cuts consumption and calls in an obligation" if pressure_delta > 0
-                          else "repays a small debt and restores a relationship")
-                consequence = f"household pressure {household['pressure']} -> {pressure}"
-                con.execute("INSERT INTO world_pulses(day,place,domain,actor,action,consequence) "
-                            "VALUES(?,?,?,?,?,?)",
-                            (day, household["place"], "family", household["surname"],
-                             action, consequence))
-                pulses.append({"day": day, "place": household["place"], "domain": "family",
-                               "actor": household["surname"], "action": action,
-                               "consequence": consequence})
+            _pulse(con, pulses, day=day, place=household["place"], domain="family",
+                   actor=household["surname"],
+                   action=("cuts consumption and calls in an obligation" if delta > 0
+                           else "repays a small debt and restores a relationship"),
+                   consequence=f"household pressure {was} -> {pressure} "
+                               f"(what {household['livelihood']} bears here is {strain})")
 
         people = rows(con, "SELECT nd.*,n.name,n.loc FROM npc_development nd "
                            "JOIN npcs n ON n.id=nd.npc ORDER BY nd.npc")
         for person in people:
             if day - int(person["last_change_day"]) < 7:
                 continue
-            insight = (f"On day {day}, experience tested the belief that {person['belief'].lower()}; "
-                       f"the unresolved aim remains to {person['aspiration'].lower()}.")
+            # An insight is authored prose about a person - "has begun separating what
+            # machines reveal from what frightened people project onto them". This used to
+            # overwrite it with a generated sentence, so a week of elapsed time destroyed
+            # the characterisation, and every later week destroyed the previous week's
+            # replacement - three hundred days of development left one templated line with
+            # a different number in it. What develops is appended, what was written stays
+            # written, and a person whose circumstances have not moved concludes nothing,
+            # because there is nothing new for them to have concluded.
+            grown = _insight_from_circumstance(person, hunger_by_place)
+            insight = _extend_insight(person["insight"], grown)
+            if insight == person["insight"]:
+                continue
             con.execute("UPDATE npc_development SET insight=?,last_change_day=? WHERE npc=?",
                         (insight, day, person["npc"]))
-            consequence = f"new insight: {insight}"
-            con.execute("INSERT INTO world_pulses(day,place,domain,actor,action,consequence) "
-                        "VALUES(?,?,?,?,?,?)",
-                        (day, person["loc"], "development", person["name"],
-                         person["autonomy"], consequence))
-            pulses.append({"day": day, "place": person["loc"], "domain": "development",
-                           "actor": person["name"], "action": person["autonomy"],
-                           "consequence": consequence})
+            _pulse(con, pulses, day=day, place=person["loc"], domain="development",
+                   actor=person["name"], action=person["autonomy"],
+                   consequence=f"new insight: {grown}")
     return pulses
+
+
+def _insight_from_circumstance(person, hunger_by_place) -> str:
+    """What this person has newly worked out, given what is actually happening to them.
+
+    Built from the place they live in rather than from the day number, so the same
+    conclusion is not reached again next week under a different date.
+    """
+    hunger = hunger_by_place.get(person["loc"])
+    condition = ("under real scarcity" if hunger is not None and hunger >= 30 else
+                 "squeezed and watchful" if hunger is not None and hunger >= 15 else
+                 "quiet, and quiet is never free" if hunger is not None else
+                 "beyond any market's reach")
+    return (f"With {person['loc']} {condition}, the belief that {person['belief'].lower()} "
+            f"is weighed against the fear of {person['fear'].lower()}.")
+
+
+INSIGHT_DEPTH = 4  # how many turns of development a person carries before the oldest goes
+
+
+def _extend_insight(existing: str, grown: str) -> str:
+    """Add what a person has just worked out without discarding who they were.
+
+    Kept bounded, because an NPC who develops for three hundred days must not arrive in
+    a brief carrying three hundred sentences. The authored first line is never the one
+    dropped: it is the only part nobody generated.
+    """
+    parts = [p.strip() for p in (existing or "").split(" | ") if p.strip()]
+    if grown in parts:
+        return " | ".join(parts)
+    parts.append(grown)
+    if len(parts) > INSIGHT_DEPTH:
+        parts = parts[:1] + parts[-(INSIGHT_DEPTH - 1):]
+    return " | ".join(parts)
 
 
 SCENE_HOURS = 4  # the cadence the untreated-bleeding tick below already prices a scene at
@@ -1491,18 +1615,23 @@ def _hp_drain(con):
             "note": "at the current rate and with nothing done about it"}
 
 
-def cmd_elapse(con, a):
-    """Pass time. Clocks tick, needs rise, wounds worsen. The engine's honest bookkeeping."""
-    if not math.isfinite(a.hours) or a.hours <= 0:
+def _pass_time(con, raw_hours, commit: bool) -> dict:
+    """Everything that happens to a body and a world while hours go by.
+
+    Extracted from `elapse` so that anything else which takes time - a ten-hour bellows
+    shift - passes it through this exact path rather than a second one that agrees today
+    and drifts tomorrow.
+    """
+    if not math.isfinite(raw_hours) or raw_hours <= 0:
         fail("time only runs forwards", "--hours 6")
-    hours = min(a.hours, 720)
+    hours = min(raw_hours, 720)
     events = []
     if int(save_get(con, "hp", 1)) <= 0:
-        out({"ok": True, "hours_passed": 0, "dead": True, "events": [],
-             "note": ("The character is at zero hit points. Nothing further progresses. "
-                      "Either they were stabilised in the moment, or this is a death and "
-                      "permadeath applies."),
-             "next": "wa api state to confirm, or record the death and forge a new character"})
+        return {"ok": True, "hours_passed": 0, "dead": True, "events": [],
+                "note": ("The character is at zero hit points. Nothing further progresses. "
+                         "Either they were stabilised in the moment, or this is a death and "
+                         "permadeath applies."),
+                "next": "wa api state to confirm, or record the death and forge a new character"}
     for key, per in (("hours_awake", 1), ("thirst_hours", 1), ("hunger_hours", 1)):
         save_set(con, key, float(save_get(con, key, 0) or 0) + hours * per)
     # Hours left over from earlier calls have to carry, or a session paced in six-hour
@@ -1513,10 +1642,10 @@ def cmd_elapse(con, a):
     total_hours = carried + hours
     whole_days = int(total_hours // 24)
     remainder_after = total_hours % 24
-    if a.commit:
+    if commit:
         save_set(con, "day_hours", remainder_after)
     current_day = int(save_get(con, "day", 1))
-    if a.commit:
+    if commit:
         advanced = advance_world_days(con, whole_days)
         day = advanced["day"]
         society_events = advanced["society_events"]
@@ -1540,7 +1669,7 @@ def cmd_elapse(con, a):
         events.append({"condition": r["condition"], "hp_lost": loss, "rate": rate["effect"],
                        "per": f"{rate['amount']} per {rate['unit']}", "ticks": ticks,
                        "cumulative": rate["cumulative"]})
-        if a.commit:
+        if commit:
             save_set(con, "hp", max(0, int(save_get(con, "hp", 0)) - loss))
     # condition progression
     for r in con.execute("SELECT ac.condition, ac.day_applied FROM active_conditions ac"):
@@ -1549,11 +1678,11 @@ def cmd_elapse(con, a):
                         "ORDER BY day_offset DESC LIMIT 1", (r["condition"], elapsed))
         if step and step["becomes"] != r["condition"]:
             if step["becomes"] == "healed":
-                if a.commit:
+                if commit:
                     con.execute("DELETE FROM active_conditions WHERE condition=?", (r["condition"],))
                 events.append({"condition": r["condition"], "becomes": "healed", "note": step["note"]})
             else:
-                if a.commit:
+                if commit:
                     con.execute("DELETE FROM active_conditions WHERE condition=?", (r["condition"],))
                     con.execute("INSERT OR REPLACE INTO active_conditions VALUES(?,?,?)",
                                 (step["becomes"], day, f"progressed from {r['condition']}"))
@@ -1564,7 +1693,7 @@ def cmd_elapse(con, a):
                           (day,)).fetchall():
         events.append({"consequence": pc["kind"], "about": pc["source"],
                        "detail": pc["detail"], "due_day": pc["due_day"]})
-        if a.commit:
+        if commit:
             con.execute("UPDATE pending_consequences SET resolved=1 WHERE id=?", (pc["id"],))
 
     # bleeding
@@ -1573,7 +1702,7 @@ def cmd_elapse(con, a):
     if bleed:
         loss = int(bleed * max(1, hours // 4))
         events.append({"condition": "untreated bleeding", "hp_lost": loss})
-        if a.commit:
+        if commit:
             save_set(con, "hp", max(0, int(save_get(con, "hp", 0)) - loss))
 
     # Needs that state an hourly cost of their own. Thirst's Failing band reads
@@ -1592,19 +1721,23 @@ def cmd_elapse(con, a):
             continue
         events.append({"condition": f"{need}: {level['name']}", "hp_lost": cost,
                        "rate": f"{per} HP per {window} hours"})
-        if a.commit:
+        if commit:
             save_set(con, "hp", max(0, int(save_get(con, "hp", 0)) - cost))
-    if a.commit:
+    if commit:
         con.commit()
-    v, _ = None, None
-    out({"ok": True, "hours_passed": hours, "events": events,
-         "society_events": society_events, "committed": bool(a.commit),
-         "calendar": {"day": day, "hour_remainder": remainder_after,
-                      "days_advanced": whole_days, "expired_clocks": advanced["expired_clocks"]},
-         "hours_awake": save_get(con, "hours_awake"),
-         "thirst_hours": save_get(con, "thirst_hours"),
-         "hunger_hours": save_get(con, "hunger_hours"),
-         "next": "call vitals to see the penalties this now imposes"})
+    return {"ok": True, "hours_passed": hours, "events": events,
+            "society_events": society_events, "committed": bool(commit),
+            "calendar": {"day": day, "hour_remainder": remainder_after,
+                         "days_advanced": whole_days, "expired_clocks": advanced["expired_clocks"]},
+            "hours_awake": save_get(con, "hours_awake"),
+            "thirst_hours": save_get(con, "thirst_hours"),
+            "hunger_hours": save_get(con, "hunger_hours"),
+            "next": "call vitals to see the penalties this now imposes"}
+
+
+def cmd_elapse(con, a):
+    """Pass time. Clocks tick, needs rise, wounds worsen. The engine's honest bookkeeping."""
+    out(_pass_time(con, a.hours, a.commit))
 
 
 def cmd_society(con, a):
@@ -1729,6 +1862,137 @@ def _group_defence(con, enemies: int, allies: int):
     if allies:
         mods.append({"source": f"{allies} ally/allies engaged", "value": min(3, allies)})
     return enemies, allies, mods, notes, sum(m["value"] for m in mods)
+
+
+def _foe_slug(con, name: str) -> str:
+    base = re.sub(r"[^a-z0-9]+", "_", (name or "foe").lower()).strip("_")[:24] or "foe"
+    taken = {r["id"] for r in con.execute("SELECT id FROM combatants")}
+    if base not in taken:
+        return base
+    n = 2
+    while f"{base}_{n}" in taken:
+        n += 1
+    return f"{base}_{n}"
+
+
+def _band_state(con):
+    """Who is still standing, and whether the band's morale has already broken.
+
+    Both rules live in the tables and neither could fire before, because nothing recorded
+    who was in the fight: `group_rules` breaks a band at a third lost or the leader down,
+    and each enemy's `tactics` says in its own words what it does then.
+    """
+    fighters = rows(con, "SELECT * FROM combatants ORDER BY side DESC, id")
+    standing = [f for f in fighters if f["state"] == "standing"]
+    enemies = [f for f in fighters if f["side"] == "enemy"]
+    up = [f for f in enemies if f["state"] == "standing"]
+    lost = len(enemies) - len(up)
+    leader_down = any(f["leader"] and f["state"] != "standing" for f in enemies)
+    breaks = bool(enemies) and (lost * 3 >= len(enemies) or leader_down)
+    return {
+        "fighters": [{k: f[k] for k in ("id", "enemy", "name", "side", "hp", "hp_max",
+                                        "armour", "morale", "leader", "state", "note")}
+                     for f in fighters],
+        "standing": len([f for f in standing if f["side"] == "enemy"]),
+        "allies_standing": len([f for f in standing if f["side"] == "ally"]),
+        "enemies_engaged": len(enemies),
+        "enemies_lost": lost,
+        "leader_down": leader_down,
+        "morale_broken": breaks,
+        "breaks_at": f"a third of {len(enemies)} lost, or the leader down",
+        "rule": ("Most fights end at the morale check, not in extermination. Roll it, or "
+                 "read each enemy's `tactics` and narrate what this band does."),
+    }
+
+
+def cmd_foe(con, a):
+    """The people the player is actually fighting: who is up, and at what cost.
+
+    `shoot` resolved a wound against a target that had no sheet, so a game master was told
+    to track the reaver's condition in narration - which meant the enemy's own hit points,
+    armour, morale and tactics were decoration. This holds them.
+    """
+    day = int(save_get(con, "day", 1))
+    added = []
+    if a.add:
+        enemy = one(con, "SELECT * FROM enemies WHERE id=? OR id LIKE ? OR name LIKE ?",
+                    (a.add, f"%{a.add}%", f"%{a.add}%"))
+        if not enemy:
+            fail(f"no enemy type matching '{a.add}'",
+                 "list: " + ", ".join(r["id"] for r in con.execute("SELECT id FROM enemies ORDER BY id"))
+                 + ". Or add the type: wa api forge define --table enemies")
+        count = max(1, min(50, a.count or 1))
+        for n in range(count):
+            name = a.name or enemy["name"]
+            if count > 1:
+                name = f"{name} {n + 1}"
+            fid = _foe_slug(con, name)
+            con.execute("INSERT INTO combatants(id,enemy,name,side,hp,hp_max,armour,morale,"
+                        "leader,state,note,day_joined) VALUES(?,?,?,?,?,?,?,?,?,'standing',?,?)",
+                        (fid, enemy["id"], name, a.side or "enemy", enemy["hp"], enemy["hp"],
+                         enemy["armour"], enemy["morale"], 1 if (a.leader and n == 0) else 0,
+                         a.note or enemy["tactics"], day))
+            added.append({"id": fid, "name": name, "enemy": enemy["id"], "hp": enemy["hp"],
+                          "armour": enemy["armour"], "morale": enemy["morale"],
+                          "tactics": enemy["tactics"]})
+        con.commit()
+
+    hit = None
+    if a.damage is not None:
+        if not a.to:
+            fail("damage has to land on someone", "--damage 7 --to <foe id>; wa api foe lists them")
+        if a.damage < 0:
+            fail("damage cannot be negative", "--damage is what got through, after armour")
+        foe = one(con, "SELECT * FROM combatants WHERE id=? OR name LIKE ?", (a.to, f"%{a.to}%"))
+        if not foe:
+            fail(f"nobody in this fight matching '{a.to}'",
+                 "in play: " + (", ".join(r["id"] for r in con.execute("SELECT id FROM combatants"))
+                                or "nobody; add one with --add <enemy>"))
+        was = int(foe["hp"])
+        now = max(0, was - a.damage)
+        state = "down" if now == 0 else foe["state"]
+        con.execute("UPDATE combatants SET hp=?, state=? WHERE id=?", (now, state, foe["id"]))
+        con.commit()
+        hit = {"id": foe["id"], "name": foe["name"], "hp_before": was, "hp_after": now,
+               "damage": a.damage, "state": state,
+               "note": (f"{foe['name']} is down." if state == "down" else
+                        f"{foe['name']} is still up, at {now} of {foe['hp_max']}.")}
+        # half strength is where most of the tables say a band starts thinking about leaving
+        if state != "down" and now * 2 <= int(foe["hp_max"]):
+            hit["at_half_strength"] = one(con, "SELECT tactics FROM enemies WHERE id=?",
+                                          (foe["enemy"],))["tactics"]
+
+    if a.flee:
+        foe = one(con, "SELECT * FROM combatants WHERE id=? OR name LIKE ?", (a.flee, f"%{a.flee}%"))
+        if not foe:
+            fail(f"nobody in this fight matching '{a.flee}'", "wa api foe lists who is in play")
+        con.execute("UPDATE combatants SET state='fled' WHERE id=?", (foe["id"],))
+        con.commit()
+
+    if a.clear:
+        removed = con.execute("SELECT COUNT(*) FROM combatants").fetchone()[0]
+        con.execute("DELETE FROM combatants")
+        con.commit()
+        out({"ok": True, "cleared": removed, "note": "the fight is over; nobody is in play"})
+
+    res = {"ok": True, **_band_state(con)}
+    if added:
+        res["added"] = added
+    if hit:
+        res["hit"] = hit
+    if not res["fighters"]:
+        res["note"] = ("nobody is in play. Put the opposition on the table with "
+                       "wa api foe --add clan_reaver --count 2 --leader")
+    else:
+        enemies_up = res["standing"]
+        _e, _a, mods, notes, total = _group_defence(con, enemies_up, res["allies_standing"])
+        res["defence_modifier"] = total
+        res["defence_components"] = mods
+        if notes:
+            res["defence_notes"] = notes
+        res["next"] = ("wa api incoming --attacker <enemy> --attackers "
+                       f"{max(1, enemies_up)} --defender-allies {res['allies_standing']}")
+    out(res)
 
 
 def cmd_group(con, a):
@@ -1872,6 +2136,12 @@ def cmd_city(con, a):
          "state": dict(st) if st else None,
          "districts": rows(con, "SELECT * FROM districts WHERE city LIKE ?", (f"%{name}%",)),
          "services": rows(con, "SELECT * FROM city_services WHERE city_class=?", (cls,)) if cls else [],
+         # what is actually for sale here, and at what multiple of the standard price. The
+         # JSON API never read this table at all, so a game master running the game through
+         # it could not price a filter in a market the play console had always known about.
+         "market": rows(con, "SELECT m.*, p.omega AS standard_price FROM markets m "
+                             "LEFT JOIN prices p ON p.key=m.item "
+                             "WHERE m.location LIKE ? ORDER BY m.item", (f"%{name}%",)),
          "faction_context": (one(con, "SELECT * FROM factions WHERE id=?", (city["faction"],))
                              if city and city["faction"] else None),
          "regional_cultures": (rows(con, "SELECT * FROM cultures WHERE region LIKE ?",
@@ -2528,11 +2798,134 @@ def cmd_salvage(con, a):
          "note": "scavenge check first; this is what is there, not whether it is found"})
 
 
+WORK_RISK_CONSEQUENCE = {
+    "low": "routine", "moderate": "dangerous", "high": "severe", "lethal": "lethal",
+}
+
+
+def _parse_pay(pay: str):
+    """The Omega a shift is worth, out of the row's own words.
+
+    '3 Omega/shift' is three. '40-150 Omega' is a range and rolls inside it. 'share of
+    salvage' is not a wage at all, and returning zero for it would have quietly paid a
+    wreck crew nothing for a shift that went well - so it says so instead.
+    """
+    text = pay or ""
+    span = re.search(r"(\d+)\s*-\s*(\d+)", text)
+    if span:
+        lo, hi = int(span.group(1)), int(span.group(2))
+        return random.randint(min(lo, hi), max(lo, hi)), None
+    flat = re.search(r"(\d+)", text)
+    if flat:
+        return int(flat.group(1)), None
+    return None, ("this work is not paid in a stated wage. Resolve what it is worth "
+                  "through `wa api salvage` or the bargain the fiction struck.")
+
+
+DURATION_HOURS = {"hour": 1.0, "day": 24.0, "week": 168.0, "shift": 8.0}
+
+
+def _parse_hours(duration: str, default: float = 8.0) -> float:
+    """How long the row says the work takes, in its own units.
+
+    Everything that did not say 'hours' - 'days', 'a week', '1-3 days' - used to pass
+    eight hours, so a week-long vein survey cost a working day and the character came
+    back neither tired nor thirsty.
+    """
+    text = (duration or "").lower()
+    m = re.search(r"(?:(\d+(?:\.\d+)?)\s*-\s*)?(\d+(?:\.\d+)?)?\s*(hour|day|week|shift)", text)
+    if not m:
+        return default
+    unit = DURATION_HOURS[m.group(3)]
+    if m.group(1) and m.group(2):          # "1-3 days"
+        lo, hi = float(m.group(1)), float(m.group(2))
+        return round(random.uniform(min(lo, hi), max(lo, hi))) * unit
+    if m.group(2):                          # "10 hours"
+        return float(m.group(2)) * unit
+    return unit                             # "a week", "days"
+
+
 def cmd_work(con, a):
+    """The jobs that fill the days between crises - and, now, actually working one.
+
+    This was a catalogue: it listed a bellows shift's skill, DC, pay, hours and risk and
+    gave a game master no way to take it, so the whole ordinary economy was reading
+    material. Taking a shift resolves the check through the same path as any other roll,
+    passes its hours through the same path as `elapse`, and pays what the row says.
+    """
+    if a.take:
+        job = one(con, "SELECT * FROM work WHERE id=? OR id LIKE ? OR name LIKE ?",
+                  (a.take, f"%{a.take}%", f"%{a.take}%"))
+        if not job:
+            fail(f"no work matching '{a.take}'",
+                 "list: " + ", ".join(r["id"] for r in con.execute("SELECT id FROM work ORDER BY id")))
+        hours = _parse_hours(job["duration"])
+        pay, unpriced = _parse_pay(job["pay"])
+        sk = one(con, "SELECT s.*, COALESCE(k.rank,0) rank FROM skills s "
+                      "LEFT JOIN skill_ranks k ON k.skill=s.id WHERE s.id=?", (job["skill"],))
+        if not sk:
+            fail(f"the {job['id']} row names a skill the tables do not have: {job['skill']}",
+                 "define it: wa api forge define --table skills")
+        attr = one(con, "SELECT * FROM attributes WHERE attr=?", (sk["attr"],))
+        breakdown = [{"source": f"{sk['attr']} {attr['score']}", "value": modifier(attr["score"])},
+                     {"source": f"{sk['id']} rank", "value": sk["rank"]}]
+        scene = _scene_modifiers(con, mods=a.mods, adhoc=a.adhoc, situation=a.situation,
+                                 applies_class=_skill_class(sk["id"]))
+        breakdown.extend(scene["parts"])
+        auto = _automatic_mods(con, sk["id"])
+        breakdown.extend(auto)
+        total_mod = sum(p["value"] for p in breakdown)
+        extras = {"automatic_penalties": auto,
+                  "inferred_from_situation": scene["inferred"],
+                  "adhoc_recorded": scene["adhoc_recorded"]}
+        if scene["unknown"]:
+            extras["unknown_modifiers"] = scene["unknown"]
+        die = random.randint(1, 20)
+        total = die + total_mod
+        outcome = ("critical" if die == 20 else "fumble" if die == 1
+                   else "success" if total >= job["dc"] else "failure")
+        went_well = outcome in ("success", "critical")
+        earned = 0 if (unpriced or not went_well) else pay + (pay // 2 if outcome == "critical" else 0)
+        res = {"ok": True, "work": dict(job), "hours": hours, "die": die,
+               "modifier_total": total_mod, "total": total, "dc": job["dc"],
+               "breakdown": breakdown, "outcome": outcome, "committed": bool(a.commit),
+               "pay": {"rate": job["pay"], "earned": earned,
+                       "note": (unpriced if unpriced else
+                                "the shift paid" if earned else
+                                "a shift that goes wrong does not pay")},
+               **extras}
+        if unpriced and went_well:
+            res["pay"]["settle_with"] = "wa api salvage --source wreck_ground"
+        # a shift that goes wrong on a dangerous job is how most people in this world are
+        # hurt; the risk column says how badly, and the attempt machinery prices it
+        res["consequence"] = _attempt_consequence(
+            outcome=outcome, margin=total - job["dc"],
+            risk=WORK_RISK_CONSEQUENCE.get(job["risk"], "routine"), consequence="bodily")
+        res["progression"] = (_train_skill(con, skill=job["skill"], action=job["name"],
+                                           dc=job["dc"], die=die, total=total,
+                                           outcome=outcome, modifier=total_mod)
+                              if a.commit else
+                              {"committed": False, "skill": job["skill"],
+                               "projected_xp": award_for(outcome, job["dc"], total_mod)})
+        if a.commit:
+            if earned:
+                save_set(con, "omega", int(save_get(con, "omega", 0) or 0) + earned)
+            con.execute("INSERT INTO log(day,entry) VALUES(?,?)",
+                        (int(save_get(con, "day", 1)),
+                         f"worked a {job['name'].lower()} ({outcome}); {earned} Omega"))
+            con.commit()
+            res["omega"] = int(save_get(con, "omega", 0) or 0)
+        else:
+            res["preview"] = "nothing was written; add --commit to work the shift"
+        # the hours are the point of a shift, and they cost what any other hours cost
+        res["time"] = _pass_time(con, hours, a.commit)
+        out(res)
+
     rows_ = (rows(con, "SELECT * FROM work WHERE id LIKE ? OR where_found LIKE ?",
                   (f"%{a.kind}%", f"%{a.kind}%")) if a.kind else rows(con, "SELECT * FROM work"))
     out({"ok": True, "count": len(rows_), "work": rows_,
          "crafting": rows(con, "SELECT * FROM crafting"),
+         "take": "wa api work --take bellows --commit works the shift: check, hours, and pay",
          "note": "work is what fills the days between crises, and it is where most NPCs are met"})
 
 
@@ -3544,6 +3937,10 @@ def cmd_shoot(con, a):
             if a.commit:
                 res["note"] = ("The hit describes the target, not the player character. "
                                "No player wound was persisted; use 'wound --commit' when the player is hit.")
+        # the engine rolled this damage and knows what the armour stopped; naming who was
+        # shot is enough, and the game master never re-enters a number the engine has
+        res["target_effect"] = _spend_damage_on_foe(
+            con, getattr(a, "at", None), trauma["tissue_damage"], commit=a.commit)
         if "first_person" not in res:
             observed = trauma_observation(trauma)
             res["first_person"] = {
@@ -3614,6 +4011,53 @@ def _violence_texture(con, damage_type: str, parent: str):
         if tx:
             return tx
     return None
+
+
+def _spend_damage_on_foe(con, foe_ref, tissue_damage: int, *, commit: bool):
+    """Take a shot's own damage off the combatant it was aimed at.
+
+    The anatomy already resolved what got through the armour at the struck structure, so
+    naming who was hit is the whole of it. Without `--at` this reports that the shot has
+    no sheet to write to, which is what used to be true of every shot in the game.
+    """
+    if not foe_ref:
+        if con.execute("SELECT COUNT(*) FROM combatants WHERE state='standing'").fetchone()[0]:
+            return {"applied": False,
+                    "note": "name who was shot with --at <foe id> and the damage lands on them",
+                    "standing": [r["id"] for r in
+                                 con.execute("SELECT id FROM combatants WHERE state='standing'")]}
+        return {"applied": False,
+                "note": ("no combatant was named and none is in play, so this hit describes "
+                         "someone the engine is not tracking. Put them on the table with "
+                         "wa api foe --add <enemy> to have their hit points kept.")}
+    foe = one(con, "SELECT * FROM combatants WHERE id=? OR name LIKE ?",
+              (foe_ref, f"%{foe_ref}%"))
+    if not foe:
+        fail(f"nobody in this fight matching '{foe_ref}'",
+             "in play: " + (", ".join(r["id"] for r in con.execute("SELECT id FROM combatants"))
+                            or "nobody; add one with wa api foe --add <enemy>"))
+    was = int(foe["hp"])
+    now = max(0, was - max(0, tissue_damage))
+    state = "down" if now == 0 else foe["state"]
+    effect = {"applied": bool(commit), "id": foe["id"], "name": foe["name"],
+              "damage": max(0, tissue_damage), "hp_before": was, "hp_after": now,
+              "hp_max": int(foe["hp_max"]), "state": state}
+    if not commit:
+        effect["note"] = "nothing was written; add --commit to spend this on them"
+        return effect
+    con.execute("UPDATE combatants SET hp=?, state=? WHERE id=?", (now, state, foe["id"]))
+    con.commit()
+    if state == "down":
+        effect["note"] = f"{foe['name']} is down."
+    else:
+        effect["note"] = f"{foe['name']} is still up, at {now} of {foe['hp_max']}."
+        if now * 2 <= int(foe["hp_max"]):
+            row = one(con, "SELECT tactics FROM enemies WHERE id=?", (foe["enemy"],))
+            if row:
+                effect["at_half_strength"] = row["tactics"]
+    effect["band"] = {k: _band_state(con)[k] for k in
+                      ("standing", "enemies_lost", "leader_down", "morale_broken")}
+    return effect
 
 
 def _cause_block(wnd, damage_type, sub):
@@ -4108,7 +4552,9 @@ REQUIRES_A_LIVING_CHARACTER = {
     "roll", "skill", "attack", "resolve", "shoot", "turn",
     "sleep", "travel", "discover", "cover",
 }
-REQUIRES_A_LIVING_CHARACTER_TO_COMMIT = {"act", "wound", "state"}
+# `work` stays open as a catalogue and refuses only the shift itself: a corpse does not
+# clock on, but a game master may still read what the yards pay
+REQUIRES_A_LIVING_CHARACTER_TO_COMMIT = {"act", "wound", "state", "work"}
 
 
 def refuse_if_dead(con, a):
@@ -4137,7 +4583,8 @@ COMMANDS = {
     "weapons": cmd_weapons, "anatomy": cmd_anatomy,
     "situation": cmd_situation, "promote": cmd_promote,
     "vitals": cmd_vitals, "consume": cmd_consume, "sleep": cmd_sleep, "elapse": cmd_elapse,
-    "group": cmd_group, "flight": cmd_flight, "rig": cmd_rig, "party": cmd_party,
+    "group": cmd_group, "foe": cmd_foe, "flight": cmd_flight, "rig": cmd_rig,
+    "party": cmd_party,
     "city": cmd_city, "map": cmd_map, "cover": cmd_cover, "travel": cmd_travel,
     "society": cmd_society, "property": cmd_property,
     "discover": cmd_discover,
@@ -4232,6 +4679,7 @@ def main(argv=None):
     sh.add_argument("--situation", help="describe the scene; modifiers are inferred")
     sh.add_argument("--support", default="", help="comma-separated related skills bearing on the shot")
     sh.add_argument("--context", help="comma-separated context keys")
+    sh.add_argument("--at", help="a combatant from `wa api foe`; --commit spends the damage on them")
     inc = sub.add_parser("incoming", help="an attack made at the player, or between NPCs")
     inc.add_argument("--attacker", help="enemy id or name; supplies the attack bonus")
     inc.add_argument("--attack-bonus", type=int,
@@ -4283,6 +4731,10 @@ def main(argv=None):
     tr = sub.add_parser("trade"); tr.add_argument("--good")
     sv = sub.add_parser("salvage"); sv.add_argument("--source")
     wk = sub.add_parser("work"); wk.add_argument("--kind")
+    wk.add_argument("--take", help="work this shift: its check, its hours, and its pay")
+    wk.add_argument("--mods", default=""); wk.add_argument("--adhoc", action="append")
+    wk.add_argument("--situation", help="describe the shift; modifiers are inferred")
+    wk.add_argument("--commit", action="store_true")
     tx = sub.add_parser("texture"); tx.add_argument("--type"); tx.add_argument("--region")
     tx.add_argument("--phase")
     af = sub.add_parser("aftermath"); af.add_argument("--window")
@@ -4309,6 +4761,17 @@ def main(argv=None):
     el.add_argument("--commit", action="store_true")
     gr = sub.add_parser("group"); gr.add_argument("--enemies", type=int, default=1)
     gr.add_argument("--allies", type=int, default=0); gr.add_argument("--morale", type=int)
+    fo = sub.add_parser("foe")
+    fo.add_argument("--add", help="an enemies-table id: puts this many of them in the fight")
+    fo.add_argument("--count", type=int, help="how many of them (default 1)")
+    fo.add_argument("--name", help="what the fiction calls them")
+    fo.add_argument("--side", choices=("enemy", "ally"), help="default enemy")
+    fo.add_argument("--leader", action="store_true", help="the first one added leads the band")
+    fo.add_argument("--note")
+    fo.add_argument("--damage", type=int, help="hit points that got through, after armour")
+    fo.add_argument("--to", help="which combatant the damage lands on")
+    fo.add_argument("--flee", help="this combatant leaves the fight")
+    fo.add_argument("--clear", action="store_true", help="the fight is over")
     fl = sub.add_parser("flight"); fl.add_argument("--maneuver"); fl.add_argument("--speed", type=int)
     fl.add_argument("--fall", type=int)
     rg = sub.add_parser("rig"); rg.add_argument("--acquire"); rg.add_argument("--name")
