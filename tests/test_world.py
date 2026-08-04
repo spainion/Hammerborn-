@@ -1324,6 +1324,37 @@ def test_living_society_covers_ownership_families_politics_and_new_city_types():
     con.close()
 
 
+def test_a_declared_limit_holds_however_well_the_die_lands():
+    """A limit is the GM's judgement that the result is unavailable. The roll cannot repeal it."""
+    # DC 1 against a trained skill: the roll will almost always beat it
+    for limit, expected in (("physics", {"impossible"}),
+                            ("ability", {"failure", "fumble"}),
+                            ("knowledge", {"failure", "fumble"})):
+        seen_rolled_success = False
+        for _ in range(12):
+            result, code = _api(
+                "turn", "--action", "I lift the entire crawler over my head",
+                "--skill", "engineering", "--dc", "1", "--limit", limit,
+                "--risk", "lethal", "--consequence", "bodily")
+            assert code == 0, result
+            assessment = result["resolution"]["attempt_assessment"]
+            assert result["resolution"]["outcome"] in expected, (limit, assessment)
+            # the attempt still happens, but the declared result never does
+            assert assessment["declared_action_allowed"] is True
+            assert assessment["declared_result_possible"] is False, (limit, assessment)
+            assert assessment["reason"], (limit, assessment)
+            if assessment["rolled_outcome"] in ("success", "critical"):
+                seen_rolled_success = True
+        assert seen_rolled_success, (
+            f"{limit}: DC 1 never rolled a success, so the ceiling was never actually tested")
+
+    # with no limit declared, the same roll succeeds normally
+    unlimited, code = _api("turn", "--action", "I tighten the coupling",
+                           "--skill", "engineering", "--dc", "1")
+    assert code == 0
+    assert unlimited["resolution"]["attempt_assessment"]["declared_result_possible"] is True
+
+
 def test_local_verify_runs_the_real_workflow_and_can_actually_fail():
     """`wa verify` is the CI guarantee without a hosted runner, so it must not be a rubber stamp."""
     verify = os.path.join(ROOT, "tools", "verify.py")

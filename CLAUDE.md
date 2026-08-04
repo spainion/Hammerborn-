@@ -134,9 +134,13 @@ and in the database.
 Never reject an action merely because it is reckless or strange. If the intended result
 exceeds the character, their knowledge, or physical law, call `turn` with `--limit ability`,
 `--limit knowledge`, or `--limit physics` and set an honest `--risk` and `--consequence`.
-The attempt occurs; the impossible result does not. A natural 20 is not magic. When the
-returned consequence requires bodily trauma, resolve it through `wound` or `shoot` before
-describing injury or death.
+The attempt occurs; the impossible result does not. A natural 20 is not magic — a declared
+limit holds whatever the die shows, and the response returns both `rolled_outcome` and
+`final_outcome` so you can narrate the good roll that still fell short. `physics` returns
+`impossible`; `ability` and `knowledge` return failure or fumble, because falling short of
+your own limits reads differently from the world refusing. When the returned consequence
+requires bodily trauma, resolve it through `wound` or `shoot` before describing injury or
+death.
 
 ### Commands you will use constantly
 

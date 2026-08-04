@@ -473,21 +473,32 @@ def _attempt_consequence(*, outcome: str, margin: int, risk: str, consequence: s
 def _constrain_attempt(*, limit: str, risk: str, consequence: str, rank: int,
                        total: int, dc: int, die: int,
                        rolled_outcome: str) -> tuple[str, dict]:
-    """Apply hard ceilings without forbidding the character from trying."""
+    """Apply hard ceilings without forbidding the character from trying.
+
+    A limit is the game master's standing judgement that the declared *result* is not
+    available to this character, so the die must not overturn it. Gating `knowledge` on
+    rank and `ability` on a missed roll made both nearly inert — a trained character or a
+    lucky one produced the impossible result anyway, which is the "a natural 20 is not
+    magic" rule failing exactly where it is needed. All three limits now hold regardless
+    of the roll; they differ in how the failure reads, not in whether it applies.
+    """
     reason = None
     outcome = rolled_outcome
     if limit == "physics":
         outcome = "impossible"
         reason = "The declared result violates the world's physical laws; luck cannot make it happen."
-    elif limit == "knowledge" and rank <= 0:
+    elif limit == "knowledge":
         outcome = "fumble" if die == 1 else "failure"
-        reason = "The character lacks the trained knowledge needed to produce the declared result."
-    elif limit == "ability" and total < dc:
+        reason = ("The character lacks the trained knowledge needed to produce the declared result."
+                  if rank <= 0 else
+                  "The declared result needs knowledge this character was never taught; "
+                  "their rank in the skill does not supply it.")
+    elif limit == "ability":
         outcome = "fumble" if die == 1 or dc - total >= 10 else "failure"
         reason = "The attempt exceeds this character's present ability under these conditions."
     assessment = {
         "limit": limit, "declared_action_allowed": True,
-        "declared_result_possible": limit != "physics", "reason": reason,
+        "declared_result_possible": limit in (None, "", "none"), "reason": reason,
         "rolled_outcome": rolled_outcome, "final_outcome": outcome,
         "consequence": _attempt_consequence(
             outcome=outcome, margin=total - dc, risk=risk, consequence=consequence),
