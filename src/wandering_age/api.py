@@ -1524,23 +1524,47 @@ def cmd_travel(con, a):
     out(res)
 
 
+def _slug(text):
+    """Place and culture keys are typed by hand at the table. 'The Throat', 'the throat'
+    and 'the_throat' are one name, and the engine should not argue about which."""
+    return re.sub(r"[^a-z0-9]+", " ", (text or "").lower()).strip()
+
+
 def cmd_discover(con, a):
+    res = {"ok": True}
     if a.place:
-        exists = one(con, "SELECT name FROM cities WHERE name LIKE ?", (f"%{a.place}%",)) or \
-                 one(con, "SELECT id FROM regions WHERE id LIKE ?", (f"%{a.place}%",))
-        if not exists:
-            fail(f"no such place '{a.place}'", "check: wa api lookup " + str(a.place))
-        # one() hands back a dict; cities answer under 'name' and regions under 'id'
-        name = exists.get("name") or exists["id"]
-        con.execute("INSERT OR REPLACE INTO discoveries VALUES(?,?,?,?)",
-                    (name, int(save_get(con, "day", 1)), a.how or "reached it", a.note or ""))
-        con.commit()
+        places = [r["name"] for r in con.execute("SELECT name FROM cities")] + \
+                 [r["id"] for r in con.execute("SELECT id FROM regions")]
+        key = _slug(a.place)
+        name = next((p for p in places if _slug(p) == key), None) or \
+            next((p for p in places if key and key in _slug(p)), None)
+        if not name:
+            fail(f"no such place '{a.place}'", "places: " + ", ".join(sorted(places)))
+        prior = one(con, "SELECT * FROM discoveries WHERE place=?", (name,))
+        # Finding a place is a fact about the campaign's history. It is not rewritten by
+        # a second command that happens to name it, and never without --commit.
+        if prior and not a.update:
+            fail(f"'{name}' was already found on day {prior['day_found']}",
+                 "discoveries are not overwritten by accident; pass --update to revise it")
+        entry = {"place": name,
+                 "day_found": prior["day_found"] if prior else int(save_get(con, "day", 1)),
+                 "how": a.how or (prior or {}).get("how") or "reached it",
+                 "notes": a.note if a.note is not None else (prior or {}).get("notes") or ""}
+        res.update({"place": name, "revises": prior, "entry": entry,
+                    "committed": bool(a.commit)})
+        if a.commit:
+            con.execute("INSERT OR REPLACE INTO discoveries VALUES(?,?,?,?)",
+                        (entry["place"], entry["day_found"], entry["how"], entry["notes"]))
+            con.commit()
+        else:
+            res["preview"] = "nothing was written; add --commit to record this discovery"
     found = rows(con, "SELECT * FROM discoveries ORDER BY day_found")
     known = {f["place"] for f in found}
     unknown = [r["name"] for r in con.execute("SELECT name FROM cities") if r["name"] not in known]
-    out({"ok": True, "found": found, "found_count": len(found),
-         "unfound_count": len(unknown), "unfound_sample": unknown[:8],
-         "note": "a place not on this list is one the player has never seen"})
+    res.update({"found": found, "found_count": len(found),
+                "unfound_count": len(unknown), "unfound_sample": unknown[:8],
+                "note": "a place not on this list is one the player has never seen"})
+    out(res)
 
 
 # ----------------------------------------------------------------- succession and population
@@ -1680,9 +1704,15 @@ def cmd_person(con, a):
     name = one(con, "SELECT name FROM name_pools WHERE culture=? ORDER BY RANDOM() LIMIT 1",
                (culture,))
     if not name:
+        known = sorted({r["culture"] for r in con.execute("SELECT culture FROM name_pools")})
+        # 'wa api city' names the faction, not the culture, so 'technocrats' is the natural
+        # thing to type for technocrat_born. Say so rather than making them read the list.
+        want = _slug(culture).replace(" ", "").rstrip("s")
+        near = [c for c in known
+                if want and (_slug(c).replace(" ", "").startswith(want)
+                             or want.startswith(_slug(c).replace(" ", "")))]
         fail(f"no names for culture '{culture}'",
-             "cultures: " + ", ".join(sorted({r["culture"] for r in
-                                              con.execute("SELECT culture FROM name_pools")})))
+             (f"did you mean {near[0]}? " if near else "") + "cultures: " + ", ".join(known))
     def seed(cat):
         r = one(con, "SELECT seed FROM npc_seeds WHERE category=? ORDER BY RANDOM() LIMIT 1", (cat,))
         return r["seed"] if r else None
@@ -2217,26 +2247,37 @@ def cmd_situation(con, a):
     """Describe a scene in plain language; get the modifiers it implies."""
     chosen, all_matches = _infer_modifiers(con, a.text)
     declared = [c.strip() for c in (a.context or "").split(",") if c.strip()]
+    assumed = not a.skill
     skill_id = a.skill or "gunplay"
     sk = one(con, "SELECT * FROM skills WHERE id LIKE ?", (f"%{skill_id}%",))
-    applies_class = "melee" if (sk and sk["id"] == "brawl") else "ranged"
-    ident_applied, ident_skipped = _identity_effects(con, sk["id"] if sk else skill_id,
-                                                     applies_class, declared)
-    auto = _automatic_mods(con, sk["id"] if sk else skill_id)
+    skill_id = sk["id"] if sk else skill_id
+    ident_applied, ident_skipped = _identity_effects(con, skill_id,
+                                                     _skill_class(skill_id), declared)
+    auto = _automatic_mods(con, skill_id)
     total = (sum(m["value"] for m in chosen) + sum(e["value"] for e in ident_applied)
              + sum(x["value"] for x in auto))
-    out({"ok": True, "description": a.text, "skill": sk["id"] if sk else skill_id,
-         "inferred_modifiers": chosen,
-         "all_phrase_matches": all_matches,
-         "identity_effects": ident_applied,
-         "identity_dormant": ident_skipped,
-         "automatic_penalties": auto,
-         "net_modifier": total,
-         "apply_with": ("wa api resolve --skill %s --mods %s --situation \"%s\""
-                        % (sk["id"] if sk else skill_id,
-                           ",".join(m["modifier"] for m in chosen) or "none",
-                           (a.text or "")[:60])),
-         "note": "nothing here is committed; pass the same text to resolve or shoot"})
+    mods = ",".join(m["modifier"] for m in chosen)
+    res = {"ok": True, "description": a.text, "skill": skill_id,
+           # a scene read as gunplay carries ranged penalties a social scene should not;
+           # the game master has to be able to see the skill was guessed, not given
+           "skill_assumed": assumed,
+           "inferred_modifiers": chosen,
+           "all_phrase_matches": all_matches,
+           "identity_effects": ident_applied,
+           "identity_dormant": ident_skipped,
+           "automatic_penalties": auto,
+           "net_modifier": total,
+           # the suggested command must reproduce this reading exactly, so the whole
+           # description goes through; only the quoting is adjusted for the shell
+           "apply_with": ("wa api resolve --skill %s%s --situation \"%s\""
+                          % (skill_id, f" --mods {mods}" if mods else "",
+                             (a.text or "").replace('"', "'"))),
+           "note": "nothing here is committed; pass the same text to resolve or shoot"}
+    if assumed:
+        res["assumption"] = ("no --skill was given, so gunplay was assumed: ranged "
+                             "modifiers and the sanity band's shooting penalty are "
+                             "included. Pass --skill for a social or technical scene.")
+    out(res)
 
 
 def cmd_promote(con, a):
@@ -2268,8 +2309,14 @@ def cmd_modifiers(con, a):
          "note": "ad hoc modifiers are allowed: --adhoc '-2:improvised grip'"})
 
 
-def _collect_mods(con, mod_csv, adhoc_list):
-    applied, total, unknown, seen = [], 0, [], set()
+def _skill_class(skill_id):
+    """Which family of modifiers a check may legitimately draw on. Everything that is
+    neither shooting nor a brawl is an ordinary task check."""
+    return {"gunplay": "ranged", "brawl": "melee"}.get(skill_id, "skill")
+
+
+def _collect_mods(con, mod_csv, adhoc_list, applies_class=None):
+    applied, total, unknown, seen, mismatched = [], 0, [], set(), []
     for name in [m.strip() for m in (mod_csv or "").split(",") if m.strip()]:
         r = one(con, "SELECT * FROM modifiers WHERE id=?", (name,)) or \
             one(con, "SELECT * FROM modifiers WHERE id LIKE ?", (f"%{name}%",))
@@ -2277,6 +2324,14 @@ def _collect_mods(con, mod_csv, adhoc_list):
             if r["id"] in seen:
                 continue
             seen.add(r["id"])
+            # applies_to is a claim about what the modifier means. A ranged cover bonus
+            # on a social check is a mistake, and a silent one is worse than a refused one.
+            if applies_class and r["applies_to"] not in (applies_class, "any"):
+                mismatched.append({"id": r["id"], "value": r["value"],
+                                   "applies_to": r["applies_to"], "asked_for": applies_class,
+                                   "why": f"{r['id']} applies to {r['applies_to']} checks, "
+                                          f"and this is a {applies_class} check"})
+                continue
             applied.append({"id": r["id"], "value": r["value"], "guidance": r["guidance"],
                             "category": r["category"], "stacks": r["stacks"]})
             total += r["value"]
@@ -2290,7 +2345,7 @@ def _collect_mods(con, mod_csv, adhoc_list):
             unknown.append(item); continue
         applied.append({"id": "adhoc", "value": v, "guidance": why or "game master judgement"})
         total += v
-    return applied, total, unknown
+    return applied, total, unknown, mismatched
 
 
 def _sanity_ranged_penalty(con, san):
@@ -2369,7 +2424,7 @@ def cmd_resolve(con, a):
     if support["unknown"]:
         fail("unknown supporting skill(s)", ", ".join(support["unknown"]))
     parts.extend(support["applied"])
-    applied, _, unknown = _collect_mods(con, a.mods, a.adhoc)
+    applied, _, unknown, mismatched = _collect_mods(con, a.mods, a.adhoc, _skill_class(sk["id"]))
     parts.extend({"source": m["id"], "value": m["value"], "guidance": m["guidance"]} for m in applied)
 
     inferred = []
@@ -2408,6 +2463,9 @@ def cmd_resolve(con, a):
         res["identity_dormant"] = ident_skipped
     if unknown:
         res["unknown_modifiers"] = unknown; res["hint"] = "see: wa api modifiers"
+    if mismatched:
+        res["mismatched_modifiers"] = mismatched
+        res["hint"] = f"see: wa api modifiers --applies {_skill_class(sk['id'])}"
     if a.seconds:
         res["time_cost_seconds"] = a.seconds
     out(res)
@@ -2455,7 +2513,7 @@ def cmd_shoot(con, a):
     if band_row:
         parts.append({"source": f"range {band_row['band']} ({a.distance}m)",
                       "value": band_row["modifier"]})
-    applied, _, unknown = _collect_mods(con, a.mods, a.adhoc)
+    applied, _, unknown, mismatched = _collect_mods(con, a.mods, a.adhoc, applies_class_for(wpn))
     parts.extend({"source": m["id"], "value": m["value"], "guidance": m["guidance"]} for m in applied)
 
     inferred = []
@@ -2513,6 +2571,8 @@ def cmd_shoot(con, a):
                       "note": f"next shot available after {wpn['cycle_seconds']}s"}}
     if unknown:
         res["unknown_modifiers"] = unknown
+    if mismatched:
+        res["mismatched_modifiers"] = mismatched
 
     if hit:
         if not sub:
@@ -2825,7 +2885,9 @@ def main(argv=None):
     tv.add_argument("--origin"); tv.add_argument("--destination")
     tv.add_argument("--uncharted", action="store_true"); tv.add_argument("--commit", action="store_true")
     ds = sub.add_parser("discover"); ds.add_argument("--place"); ds.add_argument("--how")
-    ds.add_argument("--note")
+    ds.add_argument("--note"); ds.add_argument("--commit", action="store_true")
+    ds.add_argument("--update", action="store_true",
+                    help="deliberately revise a discovery that is already on the record")
     a = p.parse_args(argv)
 
     try:

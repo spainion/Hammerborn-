@@ -49,6 +49,14 @@ def fail(msg, hint=""):
     out({"ok": False, "error": msg, "hint": hint}, 1)
 
 
+class JSONArgumentParser(argparse.ArgumentParser):
+    """A caller parsing our stdout must never have to fall back to reading argparse's
+    stderr: a bad flag is an error like any other, and answers in the same shape."""
+
+    def error(self, message: str):
+        fail(message, f"run '{self.prog} --help' for valid arguments")
+
+
 def ensure_meta(con):
     con.executescript("""
     CREATE TABLE IF NOT EXISTS forge_log(
@@ -543,8 +551,8 @@ COMMANDS = {"describe": cmd_describe, "define": cmd_define, "extend": cmd_extend
 
 
 def build_parser():
-    p = argparse.ArgumentParser(prog="wa api forge", description=__doc__)
-    sub = p.add_subparsers(dest="cmd", required=True)
+    p = JSONArgumentParser(prog="wa api forge", description=__doc__)
+    sub = p.add_subparsers(dest="cmd", required=True)   # subparsers inherit the class
 
     d = sub.add_parser("describe"); d.add_argument("--table")
     s = sub.add_parser("similar"); s.add_argument("--table", required=True); s.add_argument("--text", required=True)
