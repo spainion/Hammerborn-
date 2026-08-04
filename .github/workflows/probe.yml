@@ -1,35 +1,23 @@
 name: probe
 
-# Temporary diagnostic. Every run of `verify` has failed in 2-10 seconds with no runner
-# assigned and no logs, on every branch and every commit in this repository's history.
-# These three jobs isolate the cause; delete this file once it is known.
+# Round two. Round one proved the cause is not workflow content: a job of nothing but
+# `echo`, with no `uses:` at all, still failed in 2 seconds with runner_id 0. That leaves
+# runner provisioning. These jobs test whether any runner label resolves at all.
 
 on: [push, workflow_dispatch]
 
 jobs:
-  # No third-party actions at all. If this passes, hosted runners work and the problem is
-  # an actions-permissions policy blocking `uses:` steps.
-  bare:
+  latest:
     runs-on: ubuntu-latest
     steps:
-      - run: |
-          echo "bare job started"
-          python3 --version
-          uname -a
+      - run: echo "ubuntu-latest ran"
 
-  # Only the checkout action. If `bare` passes and this fails, the allowlist is the cause.
-  with_checkout:
-    runs-on: ubuntu-latest
+  pinned_2204:
+    runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@v4
-      - run: echo "checkout succeeded"; ls -1 | head
+      - run: echo "ubuntu-22.04 ran"
 
-  # Both actions the real workflow uses.
-  with_setup_python:
-    runs-on: ubuntu-latest
+  pinned_2404:
+    runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.11"
-      - run: python3 --version
+      - run: echo "ubuntu-24.04 ran"
