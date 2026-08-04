@@ -86,6 +86,87 @@ def modifier(score: int) -> int:
     return (score - 10) // 2
 
 
+def _place_anchor(con, where, culture=None):
+    """Resolve free prose about where someone is to a region id or a city key.
+
+    `npcs.loc` and the audit both require a real place reference; the prose belongs in
+    `loc_detail`. A culture is the fallback because everyone comes from somewhere.
+    """
+    where = (where or "").strip()
+    place = None
+    if where:
+        place = one(con, "SELECT id FROM regions WHERE ? LIKE '%' || name || '%' "
+                         "OR ? LIKE '%' || id || '%' LIMIT 1", (where, where))
+        if not place:
+            place = one(con, "SELECT lower(replace(name,' ','_')) id FROM cities "
+                             "WHERE ? LIKE '%' || name || '%' LIMIT 1", (where,))
+    if not place and culture:
+        # a culture's home is sometimes a region and sometimes a city; both are real places
+        cul = one(con, "SELECT region FROM cultures WHERE id=?", (culture,))
+        home = (cul or {}).get("region")
+        if home and one(con, "SELECT 1 FROM regions WHERE id=?", (home,)):
+            return home
+        if home and one(con, "SELECT 1 FROM cities WHERE lower(replace(name,' ','_'))=?", (home,)):
+            return home
+    return place["id"] if place else None
+
+
+def _place_name(con, place_id):
+    """The name a person would say for a place key, for prose that a player reads."""
+    if not place_id:
+        return ""
+    named = one(con, "SELECT name FROM regions WHERE id=?", (place_id,)) or \
+        one(con, "SELECT name FROM cities WHERE lower(replace(name,' ','_'))=?", (place_id,))
+    return named["name"] if named else place_id
+
+
+def _player_npc_id(con):
+    """The id the living character holds, or would hold, in the world's registry of people.
+
+    Shared so a preview names exactly the id a commit would write, collision and all.
+    """
+    recorded = save_get(con, "player_npc")
+    if recorded:
+        return recorded
+    ident = {r["key"]: r["value"] for r in con.execute("SELECT * FROM identity")}
+    name = save_get(con, "character") or ident.get("name") or "the character"
+    base = re.sub(r"[^a-z0-9]+", "_", name.lower()).strip("_") or "the_character"
+    # somebody else may already answer to that name; the player does not overwrite them
+    return base if not one(con, "SELECT 1 FROM npcs WHERE id=?", (base,)) else f"{base}_pc"
+
+
+def _ensure_player_npc(con):
+    """Register the living character as a person in the world, and return their npc id.
+
+    A character who is nowhere in `npcs` cannot hold a claim, be named in a transfer, or
+    be found by whoever comes after. Ownership resolves against `npcs`, so this is what
+    makes the player a possible owner rather than a special case bolted onto property.
+    Idempotent: it refreshes the row it already wrote rather than making a second one.
+    """
+    ident = {r["key"]: r["value"] for r in con.execute("SELECT * FROM identity")}
+    name = save_get(con, "character") or ident.get("name") or "the character"
+    npc_id = _player_npc_id(con)
+    where = save_get(con, "location", "") or ""
+    loc = _place_anchor(con, where, ident.get("culture")) or "ashflats"
+    con.execute(
+        "INSERT INTO npcs(id,name,status,loc,disposition,ghost,note,loc_detail) "
+        "VALUES(?,?,'alive',?,'player',0,?,?) "
+        "ON CONFLICT(id) DO UPDATE SET name=excluded.name, status=excluded.status, "
+        "loc=excluded.loc, note=excluded.note, loc_detail=excluded.loc_detail",
+        (npc_id, name, loc, "The living player character.", where))
+    voice = one(con, "SELECT id FROM voices WHERE scope='culture' AND scope_id=?",
+                (ident.get("culture"),))
+    if voice and not one(con, "SELECT 1 FROM npc_voice WHERE npc=?", (npc_id,)):
+        # the register is the culture's; the wants are the player's own and the engine
+        # does not presume to write them
+        con.execute("INSERT INTO npc_voice(npc,base_voice,quirk,wants,withholds,opening_note) "
+                    "VALUES(?,?,'','','',?)",
+                    (npc_id, voice["id"],
+                     "The player speaks for this character; the register is their culture's."))
+    save_set(con, "player_npc", npc_id)
+    return npc_id
+
+
 def advance_world_days(con, days: int) -> dict:
     """Advance the calendar and every unresolved hook through one shared path."""
     if days < 0:
@@ -110,10 +191,49 @@ def advance_world_days(con, days: int) -> dict:
 
 
 # ----------------------------------------------------------------- commands
+def _move_character(con, a, ident):
+    """Record where the character now is. Returns the move, or None if none was asked for.
+
+    Where someone stands is state like any other, and the engine owned no way to change
+    it: `travel` resolves a journey, `discover` records that a place exists, and neither
+    moves the body. This does, and it moves the character's registered person with them
+    so ownership and society keep pointing at the same place.
+    """
+    where = getattr(a, "location", None)
+    if where is None:
+        if getattr(a, "commit", False):
+            fail("state --commit writes nothing on its own",
+                 'pass --location "<where the character is>" to record a move')
+        return None
+    where = where.strip()
+    if not where:
+        fail("a location must say where the character is",
+             'example: --location "The Many Mile, Silt Market, under the awnings"')
+    previous = save_get(con, "location")
+    move = {"from": previous, "to": where,
+            "place": _place_anchor(con, where, ident.get("culture")),
+            "committed": bool(a.commit)}
+    if not move["place"]:
+        # not a refusal: the world is bigger than the tables, and a named nowhere is still
+        # somewhere. The GM is told the engine could not anchor it, and can name a region.
+        move["unanchored"] = ("no region or city in this name; the move is recorded as prose. "
+                              "Include a known place if later commands should resolve it.")
+    if a.commit:
+        save_set(con, "location", where)
+        _ensure_player_npc(con)
+        con.execute("INSERT INTO log(day,entry) VALUES(?,?)",
+                    (int(save_get(con, "day", 1)), f"moved to {where}"))
+        con.commit()
+    else:
+        move["preview"] = "nothing was written; add --commit to record the move"
+    return move
+
+
 def cmd_state(con, a):
     hp, hp_max = int(save_get(con, "hp", 0)), int(save_get(con, "hp_max", 1))
     san, mor = int(save_get(con, "sanity", 50)), int(save_get(con, "morality", 50))
     ident = {r["key"]: r["value"] for r in con.execute("SELECT * FROM identity")}
+    moved = _move_character(con, a, ident)
     payload = {
         "ok": True,
         "day": int(save_get(con, "day", 1)),
@@ -177,6 +297,8 @@ def cmd_state(con, a):
                 "LEFT JOIN skill_ranks sr ON sr.skill=se.skill ORDER BY se.skill"
             )
         }
+    if moved:
+        payload["moved"] = moved
     out(payload)
 
 
@@ -501,6 +623,33 @@ def _shock_penalty(con):
     return (state or {}).get("name"), (-int(match.group(1)) if match else 0)
 
 
+def _relieve_blood_loss(con, active):
+    """Blood loss is a track that only ever climbed. Closing a bleed has to move it back.
+
+    Every source that raises `blood_loss` — `wound`, `shoot`, a failed `treat` — adds the
+    wound's own `blood_rate`, so a successful treatment removes exactly that rate again:
+    it is the accrual you just stopped. When nothing is left open — no untreated wound
+    that bleeds, no bleeding condition — the track has no source at all and reads zero.
+    Hit points are not given back; blood loss is the shock track, not the injury.
+    """
+    before = int(save_get(con, "blood_loss", 0) or 0)
+    after = max(0, before - int((active or {}).get("blood_rate") or 0))
+    still_open = one(con, "SELECT COUNT(*) n FROM active_wounds aw JOIN wounds w ON w.id=aw.wound "
+                          "WHERE aw.treated=0 AND COALESCE(w.blood_rate,0) > 0")["n"]
+    bleeding = one(con, "SELECT 1 FROM active_conditions WHERE condition='bleeding'")
+    cleared = not still_open and not bleeding
+    if cleared:
+        after = 0
+    save_set(con, "blood_loss", after)
+    state = one(con, "SELECT name,effect FROM shock_states WHERE ? BETWEEN lo AND hi", (after,))
+    return {"before": before, "after": after,
+            "sources_remaining": {"bleeding_wounds": still_open, "bleeding_condition": bool(bleeding)},
+            "cleared": cleared,
+            "shock": dict(state) if state else None,
+            "note": ("nothing is bleeding now; the shock track has no source left"
+                     if cleared else "the rate you stopped is off the track; the rest is still open")}
+
+
 def cmd_treat(con, a):
     """Attempt real first aid on an active wound or condition, at the DC the table states.
 
@@ -582,16 +731,21 @@ def cmd_treat(con, a):
             con.execute("DELETE FROM active_conditions WHERE condition=?", (cond["id"],))
             con.execute("INSERT INTO log(day,entry) VALUES(?,?)",
                         (day, f"treated {cond['id']} ({cond['cure']})"))
+        result["blood_loss"] = _relieve_blood_loss(con, active)
         con.commit()
     elif a.commit:
         # a failed attempt is not free: the wound bleeds another round under your hands,
         # or the condition takes the toll its own effect text states
         cost = {"blood_loss": 0, "hp": 0}
         if active:
-            bl = int(save_get(con, "blood_loss", 0) or 0) + int(active["blood_rate"] or 0)
+            was = int(save_get(con, "blood_loss", 0) or 0)
+            bl = was + int(active["blood_rate"] or 0)
             save_set(con, "blood_loss", bl)
             cost["blood_loss"] = int(active["blood_rate"] or 0)
-            result["blood_loss"] = bl
+            shock = one(con, "SELECT name,effect FROM shock_states WHERE ? BETWEEN lo AND hi", (bl,))
+            result["blood_loss"] = {"before": was, "after": bl, "cleared": False,
+                                    "shock": dict(shock) if shock else None,
+                                    "note": "the wound bled another round under your hands"}
         else:
             rate = _condition_hp_rate(cond)
             if rate:
@@ -904,21 +1058,76 @@ def cmd_progression(con, a):
          "rule": "Every committed consequential action trains its individual skill; ranks have no cap."})
 
 
+# key -> (table, searched columns, row limit). The keys above the rule were the whole of
+# lookup once, and stay exactly as they were; everything under it is the rest of the world,
+# which a scene needs as often as it needs lore. Each section is capped so a common word
+# cannot return the encyclopedia.
+LOOKUP_SECTIONS = (
+    ("terms", "terms", ("term", "definition"), 8),
+    ("cities", "cities", ("name", "note"), 8),
+    ("lore", "lore", ("title", "body"), 4),
+    ("materials", "materials", ("name", "properties"), 4),
+    ("engineering", "engineering", ("system", "principle"), 4),
+    ("tech", "faction_tech", ("name", "effect"), 5),
+    ("npcs", "npcs", ("name", "note"), 5),
+    ("history", "timeline", ("event", "detail"), 5),
+    # ---- everything the world is made of, which lookup used to be blind to
+    ("regions", "regions", ("id", "name", "terrain", "hazard", "lore"), 3),
+    ("cultures", "cultures", ("id", "name", "creed", "sacred", "forbidden", "notes"), 3),
+    ("factions", "factions", ("id", "name", "creed", "holds"), 3),
+    ("trade", "trade_goods", ("id", "name", "category", "note"), 3),
+    ("prices", "prices", ("key",), 3),
+    ("items", "items", ("id", "kind", "notes"), 3),
+    ("weapons", "weapons", ("id", "name", "class", "notes"), 3),
+    ("armour", "armour", ("id", "name", "covers", "notes"), 3),
+    ("vehicles", "vehicles", ("id", "realm", "gait", "note"), 3),
+    ("work", "work", ("id", "name", "where_found", "skill", "note"), 3),
+    ("crafting", "crafting", ("id", "makes", "needs", "skill", "note"), 3),
+    ("salvage", "salvage_tables", ("source", "result"), 3),
+    ("fauna", "fauna", ("id", "name", "habitat", "adaptation", "behaviour"), 3),
+    ("skills", "skills", ("id", "description", "example_dcs"), 3),
+    ("acts", "acts", ("id", "name", "category", "description"), 3),
+    ("conditions", "conditions", ("id", "name", "effect", "cure"), 3),
+    ("wounds", "wounds", ("id", "location", "mechanism", "immediate", "untreated"), 3),
+    ("medicine", "medicine", ("id", "topic", "mechanism", "treatment"), 3),
+    ("physics", "physics", ("id", "topic", "statement", "consequence"), 3),
+    ("services", "city_services", ("service", "availability", "note"), 3),
+    ("districts", "districts", ("id", "city", "name", "what_happens_here"), 3),
+    ("idiom", "lexicon", ("term", "meaning", "usage"), 3),
+    ("types", "taxonomy", ("type_id", "name", "definition", "examples"), 3),
+    ("rumours", "rumors", ("text", "source"), 3),
+    ("hooks", "hooks", ("id", "hook"), 3),
+)
+
+
 def cmd_lookup(con, a):
-    """Search every lore table. The retrieval call an LLM makes before narrating."""
+    """Search the world, not only its lore. The retrieval call an LLM makes before narrating."""
+    if not (a.query or "").strip():
+        fail("a lookup needs something to look for", "example: wa api lookup aether_cask")
+    cap = getattr(a, "limit", None)
+    if cap is not None and cap < 1:
+        fail("a lookup needs a positive --limit", "--limit 3, or --limit 20 for a wide search")
     t = f"%{a.query}%"
-    res = {
-        "ok": True, "query": a.query,
-        "terms": rows(con, "SELECT * FROM terms WHERE term LIKE ? OR definition LIKE ? LIMIT 8", (t, t)),
-        "cities": rows(con, "SELECT * FROM cities WHERE name LIKE ? OR note LIKE ? LIMIT 8", (t, t)),
-        "lore": rows(con, "SELECT * FROM lore WHERE title LIKE ? OR body LIKE ? LIMIT 4", (t, t)),
-        "materials": rows(con, "SELECT * FROM materials WHERE name LIKE ? OR properties LIKE ? LIMIT 4", (t, t)),
-        "engineering": rows(con, "SELECT * FROM engineering WHERE system LIKE ? OR principle LIKE ? LIMIT 4", (t, t)),
-        "tech": rows(con, "SELECT * FROM faction_tech WHERE name LIKE ? OR effect LIKE ? LIMIT 5", (t, t)),
-        "npcs": rows(con, "SELECT * FROM npcs WHERE name LIKE ? OR note LIKE ? LIMIT 5", (t, t)),
-        "history": rows(con, "SELECT * FROM timeline WHERE event LIKE ? OR detail LIKE ? LIMIT 5", (t, t)),
-    }
-    res["total_hits"] = sum(len(v) for k, v in res.items() if isinstance(v, list))
+    present = {r[0] for r in con.execute(
+        "SELECT name FROM sqlite_master WHERE type='table'")}
+    res = {"ok": True, "query": a.query}
+    searched = []
+    for key, table, columns, limit in LOOKUP_SECTIONS:
+        if table not in present:
+            continue          # a forge revert can drop a table; a lookup should not crash
+        where = " OR ".join(f"{col} LIKE ?" for col in columns)
+        rowcap = int(limit if cap is None else cap)
+        res[key] = rows(con, f"SELECT * FROM {table} WHERE {where} LIMIT {rowcap}",
+                        (t,) * len(columns))
+        searched.append(table)
+    res["total_hits"] = sum(len(v) for v in res.values() if isinstance(v, list))
+    res["searched_tables"] = len(searched)
+    res["sections_with_hits"] = sorted(k for k, v in res.items()
+                                       if isinstance(v, list) and v)
+    if not res["total_hits"]:
+        res["note"] = ("nothing in the world tables carries this name. It is not canon yet: "
+                       "invent it in register and record it with `wa api fact`, or define it "
+                       "properly with `wa api forge define`.")
     out(res)
 
 
@@ -1390,25 +1599,47 @@ def cmd_property(con, a):
         fail("a property transfer requires --why", "state sale, inheritance, seizure, gift, or judgement")
     owner_type = a.owner_type or "person"
     owner_queries = {
-        "person": "SELECT 1 FROM npcs WHERE id=?",
-        "household": "SELECT 1 FROM households WHERE id=?",
-        "group": "SELECT 1 FROM social_groups WHERE id=? UNION SELECT 1 FROM political_bodies WHERE id=?",
-        "faction": "SELECT 1 FROM factions WHERE id=?",
+        "person": "SELECT id FROM npcs WHERE id=?",
+        "household": "SELECT id FROM households WHERE id=?",
+        "group": "SELECT id FROM social_groups WHERE id=? UNION SELECT id FROM political_bodies WHERE id=?",
+        "faction": "SELECT id FROM factions WHERE id=?",
     }
     params = (a.transfer, a.transfer) if owner_type == "group" else (a.transfer,)
-    if not con.execute(owner_queries[owner_type], params).fetchone():
+    resolved = one(con, owner_queries[owner_type], params)
+    owner_id = resolved["id"] if resolved else None
+    is_player = False
+    if owner_type == "person" and not owner_id:
+        # A person can be the living character, who is a person in this world like any
+        # other. They are matched by id or by the name they are played under, and
+        # registered on the spot if the campaign predates that registration.
+        wanted = _slug(a.transfer)
+        player_name = save_get(con, "character") or ""
+        player_id = _player_npc_id(con) if player_name else ""
+        if wanted and wanted in (_slug(player_name), _slug(player_id)):
+            is_player = True
+            owner_id = _ensure_player_npc(con) if a.commit else player_id
+        else:
+            byname = one(con, "SELECT id FROM npcs WHERE lower(name)=lower(?)", (a.transfer,))
+            owner_id = byname["id"] if byname else None
+    if not owner_id:
+        known = ", ".join(r["id"] for r in con.execute(
+            "SELECT id FROM npcs ORDER BY id LIMIT 12")) if owner_type == "person" else ""
         fail(f"unknown {owner_type} owner '{a.transfer}'",
-             "inspect `society` and transfer only to a persisted person, household, group, or faction")
+             "inspect `society` and transfer only to a persisted person, household, group, "
+             "or faction" + (f"; people: {known}" if known else "") +
+             (f"; or the living character, {save_get(con, 'character')}"
+              if owner_type == "person" and save_get(con, "character") else ""))
     preview = {"from": {"type": prop["owner_type"], "id": prop["owner_id"]},
-               "to": {"type": owner_type, "id": a.transfer}, "basis": a.why}
+               "to": {"type": owner_type, "id": owner_id, "is_player": is_player},
+               "basis": a.why}
     if a.commit:
         day = int(save_get(con, "day", 1))
         con.execute("UPDATE properties SET owner_type=?,owner_id=?,claim_basis=? WHERE id=?",
-                    (owner_type, a.transfer, a.why, a.id))
+                    (owner_type, owner_id, a.why, a.id))
         con.execute("INSERT INTO world_pulses(day,place,domain,actor,action,consequence) "
                     "VALUES(?,?,?,?,?,?)",
-                    (day, prop["place"], "ownership", a.transfer, "takes legal possession",
-                     f"{prop['name']}: {prop['owner_id']} -> {a.transfer}; basis: {a.why}"))
+                    (day, prop["place"], "ownership", owner_id, "takes legal possession",
+                     f"{prop['name']}: {prop['owner_id']} -> {owner_id}; basis: {a.why}"))
         con.commit()
     out({"ok": True, "property": prop, "transfer": preview, "committed": bool(a.commit)})
 
@@ -1488,9 +1719,28 @@ def cmd_flight(con, a):
 
 def cmd_rig(con, a):
     """The vehicle actually owned: fuel, water, damage, crew."""
+    if a.fuel is not None and (not math.isfinite(a.fuel) or a.fuel < 0):
+        fail("fuel cannot be negative or non-finite", "--fuel is a non-negative amount")
+    refuelled = None
+    if a.fuel is not None and not a.acquire:
+        # Refuelling is its own act. Re-acquiring the vehicle to fill it would silently
+        # restore its damage as well, which is how a burned rig became a new one.
+        st = one(con, "SELECT * FROM vehicle_state WHERE id='current'")
+        if not st:
+            fail("no vehicle to refuel",
+                 "acquire one first: wa api rig --acquire dust_crawler --name 'the Kestrel' --commit")
+        before, after = round(float(st["fuel"] or 0), 2), round(a.fuel, 2)
+        refuelled = {"before": before, "after": after, "added": round(after - before, 2),
+                     "committed": bool(a.commit)}
+        if a.commit:
+            con.execute("UPDATE vehicle_state SET fuel=? WHERE id='current'", (after,))
+            con.execute("INSERT INTO log(day,entry) VALUES(?,?)",
+                        (int(save_get(con, "day", 1)),
+                         f"{st['name']} fuel set to {after} (was {before})"))
+            con.commit()
+        else:
+            refuelled["preview"] = "nothing was written; add --commit to fill the tank"
     if a.acquire:
-        if a.fuel is not None and (not math.isfinite(a.fuel) or a.fuel < 0):
-            fail("fuel cannot be negative or non-finite", "--fuel is a non-negative amount")
         tmpl = one(con, "SELECT * FROM vehicles WHERE id LIKE ?", (f"%{a.acquire}%",))
         if not tmpl:
             fail(f"no vehicle template '{a.acquire}'",
@@ -1498,7 +1748,7 @@ def cmd_rig(con, a):
         hp = int(str(tmpl["hp"]).split("/")[0] or 10)
         proposed = {"id": "current", "template": tmpl["id"],
                     "name": a.name or tmpl["id"].replace("_", " "), "hp": hp,
-                    "hp_max": hp, "fuel": a.fuel if a.fuel is not None else 4.0,
+                    "hp_max": hp, "fuel": round(a.fuel, 2) if a.fuel is not None else 4.0,
                     "water": 4.0, "cargo_used": 0, "crew": "", "damage": "", "notes": ""}
         if not a.commit:
             out({"ok": True, "committed": False, "proposed_rig": proposed,
@@ -1517,6 +1767,7 @@ def cmd_rig(con, a):
     burn = one(con, "SELECT * FROM fuel_burn WHERE realm=? AND speed_class=?",
                (tmpl["realm"] if tmpl else "ground", tmpl["speed"] if tmpl else 2))
     out({"ok": True, "rig": dict(st), "template": dict(tmpl) if tmpl else None,
+         "refuelled": refuelled,
          "burn_rate": dict(burn) if burn else None,
          "damage_systems": rows(con, "SELECT * FROM vehicle_damage WHERE realm=?",
                                 (tmpl["realm"] if tmpl else "ground",)),
@@ -1718,7 +1969,8 @@ def cmd_travel(con, a):
                     "terrain": burn["terrain_mod"] if burn else None})
         if float(rig["fuel"]) < fuel_needed:
             vehicle_block = (f"{rig['name']} needs {fuel_needed} fuel for the travel day; "
-                             f"only {rig['fuel']} remains")
+                             f"only {round(float(rig['fuel']), 2)} remains. "
+                             f"Refuel with: wa api rig --fuel <amount> --commit")
         elif not route_speed_ok:
             vehicle_block = (f"the route requires speed class {route['min_speed']}; "
                              f"{rig['name']} is class {tmpl['speed']}")
@@ -1755,8 +2007,9 @@ def cmd_travel(con, a):
                 con.execute("UPDATE inventory SET qty=? WHERE item LIKE ?",
                             (str(detail["remaining"]), f"%{item}%"))
         if rig and burn:
+            # rounded on the way in: a tank does not hold 4.399999999999999 of anything
             con.execute("UPDATE vehicle_state SET fuel=? WHERE id='current'",
-                        (max(0.0, float(rig["fuel"]) - fuel_needed),))
+                        (round(max(0.0, float(rig["fuel"]) - fuel_needed), 2),))
         if not nav_ok and not lost_already:
             con.execute("INSERT OR REPLACE INTO active_conditions VALUES('lost',?,?)",
                         (day, "navigation failed on the road"))
@@ -1848,17 +2101,31 @@ def cmd_create(con, a):
             skills[name.strip()] = int(rank)
 
     prev = one(con, "SELECT * FROM characters WHERE status='active'")
-    if a.successor and not prev:
-        # the outgoing character predates the roster; register them so they can be succeeded
+    unregistered = None
+    if not prev and save_get(con, "character"):
+        # The outgoing character predates the roster. They are described now so the preview
+        # can report them, and written only if this creation is committed - a preview that
+        # registered a character would be a write with no --commit behind it.
         ident_prev = {r["key"]: r["value"] for r in con.execute("SELECT * FROM identity")}
-        con.execute("""INSERT INTO characters(name,culture,bloodline,upbringing,formative,
-                       trait,started_day,status) VALUES(?,?,?,?,?,?,1,'active')""",
-                    (save_get(con, "character") or ident_prev.get("name") or "the first",
-                     ident_prev.get("culture"), ident_prev.get("bloodline"),
-                     ident_prev.get("upbringing"), ident_prev.get("formative"), ""))
-        con.commit()
-        prev = one(con, "SELECT * FROM characters WHERE status='active'")
-    inherited = {}
+        unregistered = (save_get(con, "character") or ident_prev.get("name") or "the first",
+                        ident_prev.get("culture"), ident_prev.get("bloodline"),
+                        ident_prev.get("upbringing"), ident_prev.get("formative") or "", "")
+        prev = {"id": None, "name": unregistered[0]}
+
+    # Succession and a fresh start are two different things, and the engine used to do half
+    # of each: it killed the predecessor either way, then applied the inheritance rules only
+    # when --successor was passed. Which of the two this is, is decided once, here.
+    predecessor_died = int(save_get(con, "hp", 0) or 0) <= 0
+    if a.successor and prev and not predecessor_died:
+        fail(f"{prev['name']} is alive at {save_get(con, 'hp')} hit points",
+             "succession follows a death. Resolve the death first, or drop --successor to "
+             "retire them and begin a new campaign that inherits nothing")
+    if not a.successor and prev and not predecessor_died and (a.fate or a.epitaph):
+        fail(f"{prev['name']} is alive; a fate and an epitaph describe a death",
+             "pass --successor after they die to record how, or create without --fate/--epitaph "
+             "to retire them")
+
+    inherited, discarded = {}, []
     if a.successor and prev:
         for r in con.execute("SELECT id,player_rep FROM factions"):
             new_rep = int(r["player_rep"] / 2)
@@ -1867,32 +2134,68 @@ def cmd_create(con, a):
         inherited["canon_facts"] = con.execute("SELECT COUNT(*) FROM canon_facts").fetchone()[0]
         inherited["threads"] = [r["id"] for r in con.execute(
             "SELECT id FROM narrative_threads WHERE status='open'")]
+    elif prev:
+        discarded = [
+            {"what": "faction standing", "rule": "zeroed; nobody here knows this face"},
+            {"what": "location", "rule": "reset to this origin's own region"},
+            {"what": "threats",
+             "count": con.execute("SELECT COUNT(*) FROM threats").fetchone()[0],
+             "rule": "cleared; they were dangers to a person who is no longer here"},
+            {"what": "running clocks",
+             "count": con.execute("SELECT COUNT(*) FROM hooks WHERE resolved=0 "
+                                  "AND clock_days IS NOT NULL").fetchone()[0],
+             "rule": "stopped; nothing has been ticking against this character"},
+            {"what": "open threads",
+             "count": con.execute("SELECT COUNT(*) FROM narrative_threads "
+                                  "WHERE status='open'").fetchone()[0],
+             "rule": "closed; none of this is their story. A successor carries them at "
+                     "reduced weight, a stranger does not carry them at all"},
+            {"what": "arc", "rule": "reset to its first beat"},
+        ]
+
+    starting_place = _place_anchor(con, "", o["culture"])
+    starting_location = _place_name(con, starting_place)
 
     result = {"ok": True, "origin": dict(o), "name": a.name or o["name"],
               "attributes": attrs, "modifiers": {k: modifier(v) for k, v in attrs.items()},
               "hp_max": hp_max, "skills": skills,
               "kit": o["starting_kit"], "omega": o["starting_omega"],
               "hook": o["hook"], "successor": bool(a.successor),
+              "mode": "successor" if a.successor else "new_campaign",
+              "predecessor": ({"name": prev["name"],
+                               "becomes": "dead" if predecessor_died else "retired"}
+                              if prev else None),
               "inherits": inherited or None,
+              "discards": discarded or None,
+              "starting_location": starting_location,
+              "location_note": ("the new character starts in their own region; set where "
+                                'they actually are with: wa api state --location "..." --commit'),
               "committed": bool(a.commit)}
 
     if a.commit:
         day = int(save_get(con, "day", 1))
+        if unregistered:
+            con.execute("""INSERT INTO characters(name,culture,bloodline,upbringing,formative,
+                           trait,started_day,status) VALUES(?,?,?,?,?,?,1,'active')""",
+                        unregistered)
+            prev = one(con, "SELECT * FROM characters WHERE status='active'")
         if prev:
-            con.execute("UPDATE characters SET status='dead', ended_day=?, fate=?, epitaph=? "
-                        "WHERE id=?", (day, a.fate or "unrecorded", a.epitaph or "", prev["id"]))
-            # loc must be a place reference; the prose goes in loc_detail
-            where = save_get(con, "location", "") or ""
-            place = one(con, "SELECT id FROM regions WHERE ? LIKE '%' || name || '%' "
-                             "OR ? LIKE '%' || id || '%' LIMIT 1", (where, where))
-            if not place:
-                place = one(con, "SELECT lower(replace(name,' ','_')) id FROM cities "
-                                 "WHERE ? LIKE '%' || name || '%' LIMIT 1", (where,))
-            con.execute("""INSERT OR REPLACE INTO npcs(id,name,status,loc,loc_detail,
-                           disposition,ghost,note) VALUES(?,?,'dead',?,?,'-',0,?)""",
-                        (f"late_{prev['id']}", prev["name"],
-                         place["id"] if place else "ashflats", where,
-                         (a.epitaph or "A previous character. What they did is still on the record.")))
+            ended = "dead" if predecessor_died else "retired"
+            con.execute("UPDATE characters SET status=?, ended_day=?, fate=?, epitaph=? "
+                        "WHERE id=?",
+                        (ended, day,
+                         a.fate or ("unrecorded" if predecessor_died else None),
+                         a.epitaph or None, prev["id"]))
+            if predecessor_died:
+                # the dead enter the world as an NPC; loc must be a place reference and the
+                # prose goes in loc_detail. A retired character simply walked out of play.
+                where = save_get(con, "location", "") or ""
+                con.execute("""INSERT OR REPLACE INTO npcs(id,name,status,loc,loc_detail,
+                               disposition,ghost,note) VALUES(?,?,'dead',?,?,'-',0,?)""",
+                            (f"late_{prev['id']}", prev["name"],
+                             _place_anchor(con, where) or "ashflats", where,
+                             (a.epitaph or
+                              "A previous character. What they did is still on the record.")))
         con.execute("""INSERT INTO characters(name,culture,bloodline,upbringing,formative,trait,
                        started_day,status) VALUES(?,?,?,?,?,?,?,'active')""",
                     (a.name or o["name"], o["culture"], o["bloodline"], o["upbringing"],
@@ -1913,8 +2216,13 @@ def cmd_create(con, a):
         for k, v in (("character", a.name or o["name"]), ("hp", hp_max), ("hp_max", hp_max),
                      ("sanity", 100), ("morality", 50), ("omega", o["starting_omega"]),
                      ("blood_loss", 0), ("hours_awake", 8), ("thirst_hours", 4),
-                     ("hunger_hours", 6)):
+                     ("hunger_hours", 6),
+                     # a new person does not arrive standing where the last one's crawler
+                     # was lost. Their own region is the honest default until the GM says
+                     # otherwise with `wa api state --location`.
+                     ("location", starting_location)):
             save_set(con, k, v)
+        con.execute("DELETE FROM save WHERE key='player_npc'")
         con.execute("DELETE FROM active_wounds")
         con.execute("DELETE FROM active_conditions")
         con.execute("UPDATE habituation SET count=0, current_mult=1.0")
@@ -1930,11 +2238,26 @@ def cmd_create(con, a):
             con.execute("UPDATE narrative_threads SET weight = MAX(1, weight - 1) WHERE status='open'")
         else:
             con.execute("UPDATE factions SET player_rep = 0")
+            if prev:
+                # a stranger inherits nothing that belonged to the last character: not the
+                # people hunting them, not the clocks running on them, not their story, and
+                # not the act they had reached in it.
+                con.execute("DELETE FROM threats")
+                con.execute("UPDATE hooks SET resolved=1 "
+                            "WHERE resolved=0 AND clock_days IS NOT NULL")
+                con.execute("UPDATE narrative_threads SET status='closed' WHERE status='open'")
+                con.execute("UPDATE arc_beats SET status='pending'")
+                first = one(con, "SELECT rowid FROM arc_beats ORDER BY act,rowid LIMIT 1")
+                if first:
+                    con.execute("UPDATE arc_beats SET status='active' WHERE rowid=?",
+                                (first["rowid"],))
+        _ensure_player_npc(con)
         con.execute("INSERT INTO log(day,entry) VALUES(?,?)",
                     (day, f"new character: {a.name or o['name']} ({o['id']})"
-                          f"{' as successor' if a.successor else ''}"))
+                          f"{' as successor' if a.successor else ' (new campaign)'}"))
         con.commit()
         result["now_active"] = a.name or o["name"]
+        result["registered_as"] = save_get(con, "player_npc")
     out(result)
 
 
@@ -2166,6 +2489,11 @@ def _tok(text):
     return max(1, len(str(text)) // 4)
 
 
+# The number of open threads a brief carries whatever the budget says. It is the old fixed
+# LIMIT, kept as a floor rather than a ceiling: below it a scene has nothing to be about.
+THREAD_FLOOR = 4
+
+
 def cmd_brief(con, a):
     """Assemble only what this scene needs, inside a token budget.
 
@@ -2252,10 +2580,13 @@ def cmd_brief(con, a):
                 lex.append(dict(r))
     add("idiom", lex[:8], 2)
 
-    # 5. threads this scene could touch, heaviest first
+    # 5. threads this scene could touch, heaviest first. Every open one is a candidate:
+    # a fixed LIMIT 4 dropped threads silently at any budget, which is the one thing this
+    # command promises not to do. The budget decides how many fit, and the rest are
+    # reported rather than disappeared.
     threads = [dict(r) for r in con.execute(
         "SELECT id,title,summary,next_beat,weight FROM narrative_threads "
-        "WHERE status='open' ORDER BY weight DESC LIMIT 4")]
+        "WHERE status='open' ORDER BY weight DESC, id")]
     add("open_threads", threads, 1)
 
     # 6. the place
@@ -2299,8 +2630,22 @@ def cmd_brief(con, a):
     add("typography", typo, 1)
 
     # fill by priority: what a scene cannot do without goes in first
-    spent, dropped = 0, []
+    spent, dropped, omitted_threads = 0, [], []
     for priority, key, payload in sorted(candidates, key=lambda x: x[0]):
+        if key == "open_threads":
+            # threads are trimmed one at a time, heaviest kept, never as a whole section.
+            # THREAD_FLOOR of them go in regardless, because a scene with no thread at all
+            # has nothing to be about; the rest go in while the budget lasts.
+            kept = []
+            for index, thread in enumerate(payload):
+                cost = _tok(json.dumps(thread, ensure_ascii=False))
+                if index < THREAD_FLOOR or spent + cost <= budget:
+                    kept.append(thread)
+                    spent += cost
+                else:
+                    omitted_threads.append(thread)
+            brief[key] = kept
+            continue
         cost = _tok(json.dumps(payload, ensure_ascii=False))
         if priority > 1 and spent + cost > budget:
             dropped.append({"section": key, "tokens": cost, "priority": priority})
@@ -2309,6 +2654,12 @@ def cmd_brief(con, a):
         spent += cost
     brief["budget"] = {"limit_tokens": budget, "used_tokens": spent,
                        "dropped_for_budget": dropped}
+    if omitted_threads:
+        brief["omitted_for_size"] = {"open_threads": len(omitted_threads)}
+        brief["omitted_note"] = (
+            f"{len(omitted_threads)} open thread(s) did not fit this budget and are named "
+            "rather than dropped: " + ", ".join(t["id"] for t in omitted_threads) +
+            ". Raise --budget to carry them, or call `wa api threads` for all of them.")
     brief["instruction"] = (
         "Write the scene from this. Do not restate the brief. Anything not covered here, "
         "invent freely in register - then record it with: wa api fact --subject X --fact Y")
@@ -3451,6 +3802,19 @@ def cmd_incoming(con, a):
         parts.append({"source": f"called shot: {sub['name']}", "value": sub["size_mod"]})
 
     total_mod = sum(p["value"] for p in parts)
+
+    # Settle what the damage expression needs before rolling, not after. Checked further
+    # down, a `+STR` weapon with no stated strength passed silently whenever the attack
+    # missed, so the game master only found the gap on the shot that landed.
+    strength_mod = a.attacker_strength if a.attacker_strength is not None else 0
+    strength_source = "stated with --attacker-strength" if a.attacker_strength is not None else None
+    damage_expr, damage_source = wpn["damage"], f"{wpn['name']} damage"
+    if enemy and not a.weapon and re.search(r"\d+d\d+", enemy["dmg"] or ""):
+        damage_expr = enemy["dmg"]
+        damage_source = f"{enemy['name']}'s own damage line"
+    if re.search(r"\+\s*STR\b", damage_expr or "", re.IGNORECASE) and strength_source is None:
+        fail(f"{damage_expr!r} needs the attacker's strength modifier",
+             "pass --attacker-strength <n>, or name an enemy whose damage line states a number")
     die = random.randint(1, 20)
     total = die + total_mod
     dc = a.dc if a.dc is not None else 9
@@ -3515,18 +3879,6 @@ def cmd_incoming(con, a):
     res["hit_location"] = {"id": sub["id"], "name": sub["name"], "parent": sub["parent"],
                            "structures": sub["structures"],
                            "armour_typical": sub["armour_typical"], "effect": sub["effect"]}
-
-    if a.attacker_strength is not None:
-        strength_mod, strength_source = a.attacker_strength, "stated with --attacker-strength"
-    else:
-        strength_mod, strength_source = 0, None
-    damage_expr, damage_source = wpn["damage"], f"{wpn['name']} damage"
-    if enemy and not a.weapon and re.search(r"\d+d\d+", enemy["dmg"] or ""):
-        damage_expr = enemy["dmg"]
-        damage_source = f"{enemy['name']}'s own damage line"
-    if re.search(r"\+\s*STR\b", damage_expr or "", re.IGNORECASE) and strength_source is None:
-        fail(f"{damage_expr!r} needs the attacker's strength modifier",
-             "pass --attacker-strength <n>, or name an enemy whose damage line states a number")
 
     damage_roll = roll_damage(damage_expr, strength_modifier=strength_mod)
     armour_value, armour_source = _defender_armour(con, stated_armour, sub, at_the_player)
@@ -3633,7 +3985,7 @@ REQUIRES_A_LIVING_CHARACTER = {
     "roll", "skill", "attack", "resolve", "shoot", "turn",
     "sleep", "travel", "discover", "cover",
 }
-REQUIRES_A_LIVING_CHARACTER_TO_COMMIT = {"act", "wound"}
+REQUIRES_A_LIVING_CHARACTER_TO_COMMIT = {"act", "wound", "state"}
 
 
 def refuse_if_dead(con, a):
@@ -3696,7 +4048,9 @@ def main(argv=None):
 
     p = JSONArgumentParser(prog="wandering_age.api", description=__doc__)
     sub = p.add_subparsers(dest="cmd", required=True)
-    sub.add_parser("state")
+    stp = sub.add_parser("state")
+    stp.add_argument("--location", help="record where the character now is; needs --commit")
+    stp.add_argument("--commit", action="store_true")
     sub.add_parser("schema")
     r = sub.add_parser("roll"); r.add_argument("--attr", required=True); r.add_argument("--dc", type=int)
     s = sub.add_parser("skill"); s.add_argument("--skill", required=True); s.add_argument("--dc", type=int)
@@ -3732,6 +4086,9 @@ def main(argv=None):
     t.add_argument("--commit", action="store_true")
     pg = sub.add_parser("progression"); pg.add_argument("--limit", type=int, default=20)
     lu = sub.add_parser("lookup"); lu.add_argument("query")
+    lu.add_argument("--limit", type=int,
+                    help="rows per section; overrides the per-section default for a wider "
+                         "or tighter search")
 
     m = sub.add_parser("modifiers"); m.add_argument("--category"); m.add_argument("--applies")
     rs = sub.add_parser("resolve")

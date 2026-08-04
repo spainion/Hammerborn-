@@ -2705,6 +2705,309 @@ def test_wound_accepts_the_row_incoming_already_resolved():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+# ------------------------------------------------------- where the character actually is
+
+def test_the_character_can_be_moved_and_the_move_previews_first():
+    with _Scratch() as s:
+        before = s.save("location")
+        preview, code = s.api("state", "--location", "The Many Mile, Silt Market")
+        assert code == 0 and preview["ok"]
+        assert preview["moved"]["committed"] is False
+        assert s.save("location") == before, "a preview moved the character"
+
+        done, code = s.api("state", "--location", "The Many Mile, Silt Market", "--commit")
+        assert code == 0 and done["moved"]["committed"] is True
+        assert s.save("location") == "The Many Mile, Silt Market"
+        assert done["location"] == "The Many Mile, Silt Market", "state reported a stale location"
+        assert done["moved"]["place"], "the move resolved to no known place"
+
+        empty, code = s.api("state", "--location", "   ", "--commit")
+        assert code == 1 and empty["ok"] is False and empty["hint"]
+        naked, code = s.api("state", "--commit")
+        assert code == 1 and naked["ok"] is False, "state --commit wrote nothing and said nothing"
+
+
+def test_a_successor_does_not_arrive_where_the_last_character_died():
+    with _Scratch() as s:
+        s.sql("UPDATE save SET value='Tallow Run, beyond the tread-line' WHERE key='location'")
+        s.sql("UPDATE save SET value='0' WHERE key='hp'")
+        made, code = s.api("create", "--origin", "clan_walker", "--name", "Fen of the Ash Road",
+                           "--successor", "--commit", "--fate", "bled out on the flats",
+                           "--epitaph", "Shot a boy who had spared them.")
+        assert code == 0 and made["ok"]
+        assert s.save("location") != "Tallow Run, beyond the tread-line", \
+            "the successor inherited the dead character's position"
+        assert s.save("location"), "the successor was left standing nowhere at all"
+        state, _ = s.api("state")
+        assert state["location"] == s.save("location")
+
+
+def test_every_origin_starts_somewhere_the_world_contains():
+    with _Scratch() as s:
+        origins, _ = s.api("origins")
+        places = {r[0] for r in s.sql("SELECT name FROM regions")} | \
+                 {r[0] for r in s.sql("SELECT name FROM cities")}
+        for o in origins["origins"]:
+            rolled, code = s.api("create", "--origin", o["id"])
+            assert code == 0, rolled
+            assert rolled["starting_location"] in places, \
+                f"{o['id']} would begin at '{rolled['starting_location']}', which is nowhere"
+
+
+# ------------------------------------------------------- succession versus a fresh start
+
+def test_creating_a_non_successor_neither_kills_nor_half_inherits():
+    with _Scratch() as s:
+        alive_at = int(s.save("hp"))
+        assert alive_at > 0, "this test needs a living predecessor"
+        s.sql("DELETE FROM characters")          # a campaign that predates the roster
+        preview, code = s.api("create", "--origin", "clan_walker", "--name", "Fen")
+        assert code == 0 and preview["committed"] is False
+        assert not s.sql("SELECT id FROM characters"), "a preview registered a character"
+
+        made, code = s.api("create", "--origin", "clan_walker", "--name", "Fen", "--commit")
+        assert code == 0 and made["ok"] and made["mode"] == "new_campaign"
+
+        roster, _ = s.api("roster")
+        gone = [c for c in roster["characters"] if c["name"] != "Fen"]
+        assert gone and gone[0]["status"] == "retired", \
+            f"a living predecessor was killed off: {gone}"
+        assert not gone[0]["fate"], "a fate was invented for someone who did not die"
+
+        state, _ = s.api("state")
+        assert state["threats"] == [], "a stranger inherited the last character's threats"
+        assert state["clocks"] == [], "a stranger inherited the last character's clocks"
+        assert set(state["faction_standing"].values()) == {0}, "reputation followed a new face"
+        assert [b for b in state["arc"] if b["status"] == "active"][0]["act"] == 1, \
+            "a new campaign started mid-arc"
+        assert not s.sql("SELECT id FROM narrative_threads WHERE status='open'"), \
+            "a stranger inherited the last character's story"
+        assert not s.sql("SELECT id FROM npcs WHERE id LIKE 'late_%'"), \
+            "a living retired character was buried as an NPC"
+
+
+def test_succession_and_retirement_refuse_to_be_confused_for_each_other():
+    with _Scratch() as s:
+        early, code = s.api("create", "--origin", "clan_walker", "--name", "Fen",
+                            "--successor", "--commit", "--fate", "bled out")
+        assert code == 1 and early["ok"] is False and "alive" in early["error"]
+        assert "--successor" in early["hint"]
+        assert s.save("character") != "Fen", "a refused succession still replaced the character"
+
+        lie, code = s.api("create", "--origin", "clan_walker", "--name", "Fen",
+                          "--commit", "--epitaph", "Died bravely.")
+        assert code == 1 and lie["ok"] is False, "an epitaph was accepted for a living person"
+
+
+def test_a_successor_still_inherits_what_the_table_says_it_should():
+    with _Scratch() as s:
+        rep_before = dict(s.sql("SELECT id,player_rep FROM factions"))
+        weights = dict(s.sql("SELECT id,weight FROM narrative_threads WHERE status='open'"))
+        s.sql("UPDATE save SET value='0' WHERE key='hp'")
+        made, code = s.api("create", "--origin", "clan_walker", "--name", "Fen",
+                           "--successor", "--commit", "--fate", "bled out",
+                           "--epitaph", "Shot a boy.")
+        assert code == 0 and made["mode"] == "successor"
+        rep_after = dict(s.sql("SELECT id,player_rep FROM factions"))
+        for fac, was in rep_before.items():
+            assert rep_after[fac] == int(was / 2), f"{fac} standing was not halved"
+        after = dict(s.sql("SELECT id,weight FROM narrative_threads WHERE status='open'"))
+        assert after and all(after[t] == max(1, w - 1) for t, w in weights.items()), \
+            "open threads did not carry at reduced weight"
+        assert s.sql("SELECT id FROM npcs WHERE id LIKE 'late_%'"), \
+            "the dead character did not enter the world as an NPC"
+
+
+# ------------------------------------------------------- lookup, the retrieval call
+
+def test_lookup_can_see_the_traded_and_working_world():
+    with _Scratch() as s:
+        cask, code = s.api("lookup", "aether_cask")
+        assert code == 0 and cask["total_hits"] > 0, "a trade good the world sells is invisible"
+        assert cask["trade"], f"aether_cask is a trade good: {cask['sections_with_hits']}"
+
+        bellows, _ = s.api("lookup", "bellows")
+        assert bellows["work"], "a job people do all day is invisible to lookup"
+
+        for query, section in (("wreck_ground", "salvage"), ("scour", "fauna"),
+                               ("rebreather", "items"), ("ashflats", "regions")):
+            found, _ = s.api("lookup", query)
+            assert found[section], f"lookup '{query}' found nothing under '{section}'"
+
+        # the sections it always had are untouched
+        term, _ = s.api("lookup", "aetherite")
+        for key in ("terms", "cities", "lore", "materials", "engineering", "tech",
+                    "npcs", "history"):
+            assert key in term, f"lookup lost its original section '{key}'"
+
+        blank, code = s.api("lookup", "")
+        assert code == 1 and blank["ok"] is False and blank["hint"]
+
+        # bounded: a single letter matches nearly everything and must still come back capped
+        wide, _ = s.api("lookup", "a", "--limit", "1")
+        sections = [k for k in wide["sections_with_hits"] if isinstance(wide.get(k), list)]
+        assert sections and all(len(wide[k]) <= 1 for k in sections), "--limit was not honoured"
+
+
+# ------------------------------------------------------- the brief's budget contract
+
+def test_brief_carries_every_open_thread_or_names_the_ones_it_could_not():
+    with _Scratch() as s:
+        for extra in ("t_extra_one", "t_extra_two"):
+            s.sql("INSERT INTO narrative_threads(id,title,status,introduced_day,"
+                  "last_touched_day,summary,next_beat,weight) VALUES(?,?,'open',1,1,?,?,1)",
+                  (extra, extra, "A thread opened during play.",
+                   "Something a later scene has to answer for."))
+        total = len(s.sql("SELECT id FROM narrative_threads WHERE status='open'"))
+        assert total > 4, "this test needs more open threads than the old fixed limit"
+
+        wide, code = s.api("brief", "--budget", "8000")
+        assert code == 0
+        assert wide["budget"]["used_tokens"] < 8000, "the budget was not generous after all"
+        assert len(wide["open_threads"]) == total, \
+            f"a generous budget still dropped threads: {len(wide['open_threads'])} of {total}"
+        assert not wide.get("omitted_for_size")
+
+        tight, _ = s.api("brief", "--budget", "150")
+        carried = len(tight["open_threads"])
+        assert carried >= 1, "a scene was left with nothing to be about"
+        if carried < total:
+            assert tight["omitted_for_size"]["open_threads"] == total - carried, \
+                "threads went missing without being reported"
+            assert tight["omitted_note"]
+
+
+# ------------------------------------------------------- the rig, and its tank
+
+def test_a_rig_can_be_refuelled_without_being_reacquired():
+    with _Scratch() as s:
+        none_yet, code = s.api("rig", "--fuel", "20", "--commit")
+        assert code == 1 and none_yet["ok"] is False and "acquire" in none_yet["hint"]
+
+        s.api("rig", "--acquire", "dust_crawler", "--name", "the Kestrel", "--commit")
+        s.sql("UPDATE vehicle_state SET fuel=4.0, hp=11, damage='rudder linkage' "
+              "WHERE id='current'")
+
+        preview, code = s.api("rig", "--fuel", "20")
+        assert code == 0 and preview["refuelled"]["committed"] is False
+        assert float(s.sql("SELECT fuel FROM vehicle_state")[0][0]) == 4.0, \
+            "a refuelling preview filled the tank"
+
+        done, code = s.api("rig", "--fuel", "20", "--commit")
+        assert code == 0 and done["refuelled"]["after"] == 20.0
+        assert done["rig"]["fuel"] == 20.0, "--fuel reported ok and changed nothing"
+        assert done["rig"]["hp"] == 11 and done["rig"]["damage"] == "rudder linkage", \
+            "refuelling quietly repaired the vehicle"
+
+        bad, code = s.api("rig", "--fuel", "-2", "--commit")
+        assert code == 1 and bad["ok"] is False
+
+
+def test_fuel_left_after_a_journey_is_a_number_a_person_could_read():
+    with _Scratch() as s:
+        s.api("rig", "--acquire", "dust_crawler", "--name", "the Kestrel",
+              "--fuel", "20", "--commit")
+        s.api("travel", "--region", "ashflats", "--chart", "--commit")
+        fuel = float(s.sql("SELECT fuel FROM vehicle_state")[0][0])
+        assert fuel == round(fuel, 2), f"the tank holds {fuel}"
+        blocked, _ = s.api("travel", "--region", "ashflats", "--chart", "--commit")
+        if blocked.get("ok") is False:
+            assert not re.search(r"\d\.\d{3,}", blocked["hint"]), \
+                f"unrounded float in a refusal a player reads: {blocked['hint']}"
+
+
+# ------------------------------------------------------- the player as a person
+
+def test_the_living_character_can_own_property():
+    with _Scratch() as s:
+        who = s.save("character")
+        refused, code = s.api("property", "--id", "prop_mile_rig17", "--transfer", "nobody",
+                              "--owner-type", "person", "--why", "sale")
+        assert code == 1 and refused["ok"] is False
+
+        preview, code = s.api("property", "--id", "prop_mile_rig17", "--transfer", who,
+                              "--owner-type", "person", "--why", "bought at the Silt Market")
+        assert code == 0 and preview["ok"], f"the living character cannot own anything: {preview}"
+        assert preview["transfer"]["to"]["is_player"] is True
+        assert preview["committed"] is False
+        assert s.sql("SELECT owner_id FROM properties WHERE id='prop_mile_rig17'")[0][0] != who
+
+        done, code = s.api("property", "--id", "prop_mile_rig17", "--transfer", who,
+                           "--owner-type", "person", "--why", "bought at the Silt Market",
+                           "--commit")
+        assert code == 0 and done["committed"]
+        owner = s.sql("SELECT owner_id FROM properties WHERE id='prop_mile_rig17'")[0][0]
+        assert s.sql("SELECT id FROM npcs WHERE id=?", (owner,)), \
+            "the property points at an owner the world does not contain"
+
+
+def test_a_new_character_is_a_person_the_world_can_name():
+    with _Scratch() as s:
+        s.api("create", "--origin", "clan_walker", "--name", "Fen", "--commit")
+        registered = s.sql("SELECT id,name,status FROM npcs WHERE name='Fen'")
+        assert registered and registered[0][2] == "alive", \
+            "the living character is nowhere in the world's registry of people"
+        moved, _ = s.api("state", "--location", "The Throat", "--commit")
+        assert moved["ok"]
+        loc = s.sql("SELECT loc_detail FROM npcs WHERE name='Fen'")[0][0]
+        assert loc == "The Throat", "the character moved and their registered person did not"
+
+
+# ------------------------------------------------------- blood loss comes back down
+
+def test_treatment_takes_blood_loss_back_down():
+    with _Scratch() as s:
+        s.sql("DELETE FROM active_conditions")
+        s.sql("UPDATE skill_ranks SET rank=20 WHERE skill='medicine'")
+        first, _ = s.api("wound", "--location", "abdomen", "--mechanism", "gunshot", "--commit")
+        second, _ = s.api("wound", "--location", "thigh", "--mechanism", "gunshot", "--commit")
+        rates = sorted((first["wound"]["blood_rate"], second["wound"]["blood_rate"]))
+        peak = int(s.save("blood_loss"))
+        assert peak == sum(rates), "the wounds did not add up"
+
+        for _ in range(12):                      # a natural 1 still fumbles; keep trying
+            done, code = s.api("treat", "--commit")
+            assert code == 0
+            if done["committed"]:
+                break
+        assert done["committed"], "treatment never succeeded with rank 20 medicine"
+        assert done["blood_loss"]["after"] < done["blood_loss"]["before"], \
+            "a closed bleed left the shock track exactly where it was"
+        assert int(s.save("blood_loss")) == done["blood_loss"]["after"]
+
+        for _ in range(24):
+            done, code = s.api("treat", "--commit")
+            assert code == 0
+            if done["committed"] and done["blood_loss"]["cleared"]:
+                break
+        assert done["blood_loss"]["cleared"], "the last wound closed and blood loss stayed"
+        assert int(s.save("blood_loss")) == 0, \
+            "nothing is bleeding and the shock track still reads a wound that is not there"
+        assert not s.sql("SELECT id FROM active_wounds WHERE treated=0")
+
+
+def test_a_failed_treatment_still_costs_and_still_reports_the_track():
+    with _Scratch() as s:
+        s.sql("DELETE FROM active_conditions")
+        s.sql("UPDATE attributes SET score=1 WHERE attr='intelligence'")
+        s.sql("UPDATE skill_ranks SET rank=0 WHERE skill='medicine'")
+        hit, _ = s.api("wound", "--location", "abdomen", "--mechanism", "gunshot", "--commit")
+        rate = hit["wound"]["blood_rate"]
+        for _ in range(20):
+            was = int(s.save("blood_loss"))
+            attempt, code = s.api("treat", "--commit")
+            assert code == 0
+            if attempt["committed"]:
+                s.sql("UPDATE active_wounds SET treated=0")
+                continue
+            assert attempt["blood_loss"]["before"] == was
+            assert attempt["blood_loss"]["after"] == was + rate
+            assert int(s.save("blood_loss")) == was + rate, "failed first aid was free"
+            break
+        else:
+            raise AssertionError("the roll never failed; the retry cost went untested")
+
+
 if __name__ == "__main__":
     fns = [(n, f) for n, f in sorted(globals().items()) if n.startswith("test_")]
     failed = 0
