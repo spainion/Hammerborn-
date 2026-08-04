@@ -33,6 +33,11 @@ withhold, established facts you must not contradict, open threads, relevant idio
 typographic conventions likely to come up — inside a token budget, trimmed by priority.
 Do not load the encyclopedia to write a conversation.
 
+Every open thread is a candidate, not the heaviest handful: the budget decides how many fit,
+four go in whatever it says, and anything left out is named under `omitted_for_size` with a
+note rather than dropped in silence. If threads are missing from a brief, `budget` and
+`omitted_for_size` say which and why — read them before assuming the thread is closed.
+
 Afterwards, record what you invented, or it did not happen:
 
 ```bash
@@ -41,6 +46,22 @@ wa api scene --summary "..." --unresolved "..." --thread t_saboteur --next-beat 
 ```
 
 ---
+
+## Where the character is
+
+Position is state like everything else, and it is the engine's to record. `travel` resolves
+a journey and `discover` records that a place exists; neither moves the body. This does:
+
+```bash
+wa api state --location "The Many Mile, Silt Market, under the awnings" --commit
+```
+
+Without `--commit` it previews, like everything else. The response carries a `moved` block
+with what it was, what it now is, and the region or city the prose resolved to — and says
+so plainly under `unanchored` when it resolved to nothing the tables know. Committing also
+moves the character's registered person, so ownership and `society` keep pointing at the
+same place. Update it whenever the fiction moves the character; a stale location is a
+contradiction waiting to be narrated.
 
 ## When the character dies
 
@@ -56,17 +77,32 @@ wa api roster                         everyone who has played, and how they ende
 
 What carries: established facts, places found, open threads at reduced weight, and faction
 standing halved toward neutral — reputation attaches to a face, not a bloodline. What does
-not: gear, hallucinations, and habituation. The new character has killed nobody, so their
-first killing is their first.
+not: gear, hallucinations, habituation, and where the last character was standing. The new
+character has killed nobody, so their first killing is their first, and they begin in their
+own origin's region until you say otherwise with `wa api state --location`.
 
 The dead character enters the world as an NPC with their epitaph. Later characters can find
-their body, their debts, or their reputation.
+their body, their debts, or their reputation. The living one is registered too, which is
+what lets them hold a claim (see *Property*).
+
+**`--successor` and a fresh start are two different commands.** The engine will not let you
+blur them:
+
+- `create --successor` follows a death. It refuses while the previous character is still
+  standing, and tells you so with their hit points.
+- `create` without `--successor` is a new campaign. It **retires** the previous character
+  rather than killing them — no invented fate, no corpse in the NPC registry — and the new
+  one inherits nothing personal: faction standing is zeroed, threats cleared, running clocks
+  stopped, open threads closed, and the arc reset to its first beat. The response lists
+  exactly what was discarded under `discards`. Passing `--fate` or `--epitaph` for someone
+  who is alive is refused, because both describe a death.
 
 The engine holds you to this. At zero hit points every command the character performs —
 `roll`, `skill`, `attack`, `resolve`, `shoot`, `turn`, `sleep`, `travel`, `discover`,
-`cover`, and any committed `act` or `wound` — refuses with `ok: false` rather than quietly
-resolving. Narration, `state`, `roster`, `treat`, `elapse` and every world query stay open,
-so you can write the death, let a crewmate try, and roll the successor.
+`cover`, and any committed `act`, `wound` or `state --location` — refuses with `ok: false`
+rather than quietly resolving. A corpse does not walk anywhere. Narration, `state` as a
+query, `roster`, `treat`, `elapse` and every world query stay open, so you can write the
+death, let a crewmate try, and roll the successor.
 
 ## Populating a place
 
@@ -100,6 +136,18 @@ develop while time passes. A committed `elapse` returns their independent action
 `society_events`. Never freeze them until the player looks, and never treat children as
 scenery or miniature adults.
 
+**The player can own things.** The living character is registered as a person in the world,
+so a claim can be transferred to them by name:
+
+```bash
+wa api property --id prop_silt_stall9 --transfer "Fen of the Ash Road" \
+  --owner-type person --why "bought outright, witnessed at the Food Line" --commit
+```
+
+Person owners resolve by npc id or by name, and the transfer preview reports `is_player` so
+you know which it found. A transfer still requires `--why`: a claim with no basis is not a
+claim.
+
 ## Start of session
 
 Run these three commands and read the output before writing a word of fiction:
@@ -114,7 +162,8 @@ python3 wa api schema                # what tables exist and how many rows
 band, identity (culture, bloodline, upbringing, formative event), attributes with computed
 modifiers, skills and ranks, conscience axes, inventory, active conditions, open wounds
 with bleed rates, threats, running clocks with days remaining, faction standing, the
-current arc beat, and active hallucinations.
+current arc beat, active hallucinations, and where the character is. It is also the command
+that changes that last one — see *Where the character is*.
 
 Do not ask the player to re-tell you what happened last time. It is in `docs/CAMPAIGN.md`
 and in the database.
@@ -154,6 +203,14 @@ wa api clock  draw_weapon aimed_shot reload_revolver
 wa api turn   --action "I cut the valve free" --skill engineering --dc 14 --advance-days 1
 wa api lookup aetherite
 ```
+
+`lookup` searches the whole world, not only its lore: terms, cities, history and materials
+as before, and also trade goods and their prices, work and crafting, salvage, fauna, items,
+weapons, armour, vehicles, regions, cultures, factions, skills, acts, conditions, wounds,
+medicine, physics, city services, districts, idiom and rumour. It reports `total_hits`,
+`sections_with_hits` and `searched_tables`, and each section is capped so a common word
+cannot return the encyclopedia — `--limit N` tightens or widens that cap. When nothing
+matches, it says so: that thing is not canon yet, and inventing it is your call.
 
 Every one returns a JSON object. `--commit` writes to the database; without it you get a
 preview, which is useful when a player asks "what would happen if".
@@ -471,6 +528,16 @@ Airships have altitude bands with real effects, nine manoeuvres each with a stat
 and eleven separately damageable systems — a gas cell, a rudder, an engine. A hydrogen fire
 is not a damage entry so much as the end of the conversation.
 
+Fuel is bought, not conjured, and refuelling is its own act:
+
+```bash
+wa api rig --fuel 40 --commit         # set the tank; the rig's damage and hit points stay
+```
+
+`--fuel` sets the level rather than adding to it, and previews without `--commit` like
+everything else. Do not re-acquire a vehicle to fill it — that replaces the rig and quietly
+undoes every hit it has taken.
+
 Cities have a course, a speed, and a hunger. Cragmaw is bending south at eleven kilometres
 an hour and nobody will say why. A Devourer has districts you can stand in, from the Intake
 to the Crown, each with its own danger and access requirement.
@@ -531,6 +598,13 @@ Narrate pallor and a fast pulse, not weakness.
 **A tourniquet is the one save a layman can make.** DC 12 on a femoral bleed. Offer it as
 a possibility when someone is bleeding out; do not quietly let a character die of something
 their crewmate could have fixed.
+
+**Blood loss comes back down when the bleeding stops.** A successful committed `treat`
+returns a `blood_loss` block with `before`, `after`, what is still open, and the shock state
+that follows. Closing one bleed removes that wound's rate from the track; when nothing is
+left bleeding — no untreated wound, no bleeding condition — the track reads zero, because it
+has no source. Hit points are not given back. Narrate the shock lifting, not the wound
+undone.
 
 ---
 
@@ -609,6 +683,7 @@ applies consequences consistently.
 | How long does this take? | `wa api clock <action>` |
 | Is this wound survivable? | `wa api wound --location <loc>` |
 | What is the player carrying? | `wa api state` |
+| The character has moved. Now what? | `wa api state --location "..." --commit` |
 | Has this come up before? | `wa grow precedents` |
 | Did I break something? | `wa audit` and `wa scan` |
 
