@@ -2003,6 +2003,114 @@ def test_property_transfer_refuses_an_owner_the_world_does_not_contain():
     con.close()
 
 
+def _isolated(name):
+    """A throwaway copy of the campaign, and an api() bound to it."""
+    tmp = tempfile.mkdtemp(prefix=f"wa_{name}_")
+    db = os.path.join(tmp, f"{name}.db")
+    shutil.copy(os.path.join(ROOT, "db", "wandering_age.db"), db)
+    env = dict(os.environ, WANDERING_AGE_DB=db)
+
+    def api(*args):
+        proc = subprocess.run([sys.executable, os.path.join(ROOT, "wa"), "api", *args],
+                              cwd=ROOT, env=env, capture_output=True, text=True)
+        return json.loads(proc.stdout), proc.returncode
+    return db, api, tmp
+
+
+def test_an_expired_clock_fires_once_and_stays_inside_its_clock():
+    """A hook that comes due is resolved, so the same feud is not narrated every day."""
+    db, api, tmp = _isolated("clocks")
+    try:
+        con = __import__("sqlite3").connect(db)
+        clock, elapsed = con.execute(
+            "SELECT clock_days,elapsed FROM hooks WHERE id='cinderkin_feud'").fetchone()
+        con.close()
+        firings = []
+        for _ in range(clock - elapsed + 4):
+            payload, code = api("elapse", "--hours", "24", "--commit")
+            assert code == 0
+            firings += payload["calendar"]["expired_clocks"]
+        assert firings.count("cinderkin_feud") == 1, f"expiry re-fired: {firings}"
+        con = __import__("sqlite3").connect(db)
+        row = con.execute(
+            "SELECT elapsed,resolved FROM hooks WHERE id='cinderkin_feud'").fetchone()
+        overrun = con.execute("SELECT COUNT(*) FROM hooks WHERE clock_days IS NOT NULL "
+                              "AND elapsed > clock_days").fetchone()[0]
+        con.close()
+        assert row == (clock, 1), f"expired hook left unresolved: {row}"
+        assert overrun == 0, "a hook's elapsed ran past its own clock"
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_propagation_delays_are_read_as_written():
+    """Dice, ranges, weeks and 'immediate' must not all collapse onto the same day."""
+    db, api, tmp = _isolated("ripple")
+    try:
+        state, _ = api("state")
+        payload, code = api("ripple", "--subject", "wick", "--commit")
+        assert code == 0 and len(payload["queued"]) >= 8
+        due = {q["rule"]: q["due_day"] - state["day"] for q in payload["queued"]}
+        assert len(set(due.values())) > 1, f"every rule queued on the same day: {due}"
+        assert due["crew_scatter"] == 0, "an immediate consequence was delayed"
+        assert 3 <= due["kin_learn"] <= 8, f"kin_learn queued at +{due['kin_learn']}"
+        assert 3 <= due["witness_talks"] <= 7, f"witness_talks at +{due['witness_talks']}"
+        assert 1 <= due["bounty_posted"] <= 2, f"bounty_posted at +{due['bounty_posted']}"
+        assert due["city_eaten"] >= 7, f"a week-scale consequence at +{due['city_eaten']}"
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+    sys.path.insert(0, os.path.join(ROOT, "src"))
+    from wandering_age.api import propagation_delay
+    for text, lo, hi in (("1d6+2 days", 3, 8), ("3-7 days", 3, 7), ("1-2 days", 1, 2),
+                         ("immediate", 0, 0), ("1-3 weeks", 7, 21), ("1-4 weeks", 7, 28)):
+        seen = {propagation_delay(text)["days"] for _ in range(400)}
+        assert min(seen) >= lo and max(seen) <= hi, f"{text} produced {sorted(seen)}"
+        if lo != hi:
+            assert len(seen) > 1, f"{text} always returned the same delay"
+
+
+def test_ripple_refuses_an_event_no_rule_recognises():
+    result, code = _api("ripple", "--event", "a witness sees something they should not")
+    assert code == 1 and result["ok"] is False
+    assert "propagation" in result["error"] and "witness_talks" in result["hint"]
+    known, code = _api("ripple", "--event", "named character dies")
+    assert code == 0 and [r["id"] for r in known["rules"]] == ["kin_learn"]
+
+
+def test_scene_will_not_swallow_a_thread_the_world_does_not_have():
+    db, api, tmp = _isolated("scene")
+    try:
+        result, code = api("scene", "--summary", "Vell hailed over a relay and did not fire.",
+                           "--thread", "t_nonexistent", "--next-beat", "She calls again")
+        assert code == 1 and result["ok"] is False and "t_saboteur" in result["hint"]
+        con = __import__("sqlite3").connect(db)
+        assert con.execute("SELECT COUNT(*) FROM narrative_threads WHERE id='t_nonexistent'").fetchone()[0] == 0
+        scenes = con.execute("SELECT COUNT(*) FROM scene_log").fetchone()[0]
+        con.close()
+
+        opened, code = api("scene", "--summary", "Vell hailed over a relay and did not fire.",
+                           "--thread", "t_relay", "--new-thread", "--thread-title", "The relay call",
+                           "--next-beat", "She calls again")
+        assert code == 0 and opened["thread_opened"] == "t_relay"
+        con = __import__("sqlite3").connect(db)
+        assert con.execute("SELECT title,next_beat FROM narrative_threads WHERE id='t_relay'"
+                           ).fetchone() == ("The relay call", "She calls again")
+        assert con.execute("SELECT COUNT(*) FROM scene_log").fetchone()[0] == scenes + 1
+        con.close()
+
+        touched, code = api("scene", "--summary", "Vell names her dock and her hour.",
+                            "--thread", "t_saboteur", "--next-beat", "A neutral dock at dusk")
+        assert code == 0 and touched["thread"] == "t_saboteur" and not touched["thread_opened"]
+        con = __import__("sqlite3").connect(db)
+        beats = dict(con.execute("SELECT id,next_beat FROM narrative_threads"))
+        con.close()
+        assert beats["t_saboteur"] == "A neutral dock at dusk"
+        assert beats["t_sky"] != "A neutral dock at dusk", "a partial match touched other threads"
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 if __name__ == "__main__":
     fns = [(n, f) for n, f in sorted(globals().items()) if n.startswith("test_")]
     failed = 0
