@@ -413,8 +413,13 @@ met at a bellows shift or over a wreck, not in a firefight.
 wa api travel --region ashflats --commit    # one day: weather, navigation, supplies, rig, encounter, rest
 wa api cover --take partial_iron            # cover is a position, not a per-shot choice
 wa api cover --hit 2                        # it degrades, and eventually fails
-wa api discover --place Gutterlight         # a place is either found or it is not
+wa api discover --place Gutterlight --commit    # a place is either found or it is not
 ```
+
+`discover` previews without `--commit` like everything else, matches a place however its
+name is typed — `The Throat`, `the throat` and `the_throat` are one place — and will not
+rewrite a discovery already recorded unless you pass `--update`, because when a place was
+found is a fact about the campaign's history.
 
 A journey is resolved a day at a time, not in one roll. Failing navigation without a chart
 means the lost condition: each further day has an even chance of adding another, while
