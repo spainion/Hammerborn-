@@ -1474,23 +1474,47 @@ def test_a_turn_never_reports_success_without_resolving_what_was_asked():
     assert code == 0 and d["resolution"] and d["resolution"]["outcome"]
 
 
-def test_society_stays_small_enough_to_use_from_a_chat():
-    """A campaign accumulates forever; a per-scene call must bound itself and say so."""
-    full, code = _api("society", "--limit", "500")
-    assert code == 0 and full["ok"]
+def test_society_returns_world_content_whole_and_only_caps_what_grows():
+    """Only world pulses accumulate with play. Everything else must come back complete."""
+    STATIC = ("properties", "households", "businesses", "politics", "groups", "people")
     default, code = _api("society")
-    assert code == 0 and default["shown_per_section"] == 25
-    for section, total in default["counts"].items():
-        assert len(default[section]) <= 25, f"{section} exceeded the limit"
-        if total > 25:
-            assert default["omitted_for_size"][section] == total - 25
-    assert len(json.dumps(default)) <= len(json.dumps(full))
+    assert code == 0 and default["ok"]
+    for section in STATIC:
+        assert len(default[section]) == default["counts"][section], (
+            f"{section} was truncated, but it does not grow with play")
 
-    tight, code = _api("society", "--limit", "2")
-    assert code == 0 and all(len(tight[s]) <= 2 for s in tight["counts"])
-    # truncation is reported, never silent
-    if any(total > 2 for total in tight["counts"].values()):
-        assert tight["omitted_for_size"] and "truncated" in tight["omitted_note"]
+    with tempfile.TemporaryDirectory() as tmp:
+        db = os.path.join(tmp, "society_growth.db")
+        shutil.copy(os.path.join(ROOT, "db", "wandering_age.db"), db)
+        env = dict(os.environ, WANDERING_AGE_DB=db)
+
+        def call(*args):
+            proc = subprocess.run([sys.executable, os.path.join(ROOT, "wa"), "api", *args],
+                                  cwd=ROOT, env=env, capture_output=True, text=True)
+            return json.loads(proc.stdout), proc.returncode
+
+        before, _ = call("society")
+        for _ in range(4):
+            call("elapse", "--hours", "192", "--commit")
+        after, code = call("society")
+        assert code == 0
+        # the structural sections are unmoved by play; only world motion accumulates
+        for section in STATIC:
+            assert after["counts"][section] == before["counts"][section], section
+            assert len(after[section]) == after["counts"][section], f"{section} truncated"
+        assert after["counts"]["recent_world_motion"] > before["counts"]["recent_world_motion"]
+
+        # the growing section is capped, and says what it left out
+        assert len(after["recent_world_motion"]) <= 40
+        if after["counts"]["recent_world_motion"] > 40:
+            assert after["omitted_for_size"]["recent_world_motion"] == (
+                after["counts"]["recent_world_motion"] - 40)
+            assert "--limit" in after["omitted_note"]
+
+        raised, code = call("society", "--limit", "500")
+        assert code == 0
+        assert len(raised["recent_world_motion"]) == raised["counts"]["recent_world_motion"]
+        assert "omitted_for_size" not in raised
 
     bad, code = _api("society", "--limit", "0")
     assert code == 1 and bad["ok"] is False

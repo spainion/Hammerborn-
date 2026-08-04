@@ -974,14 +974,15 @@ def cmd_society(con, a):
     like = f"%{place}%"
     clause = " WHERE place LIKE ?" if place else ""
     params = (like,) if place else ()
-    # A campaign accumulates households, pulses and developing NPCs indefinitely. This is a
-    # per-scene call, so bound every section and say plainly what was left out rather than
-    # handing a GM a payload that outgrows the context window it has to fit in.
-    limit = 25 if a.limit is None else a.limit
+    # Properties, households, businesses, politics, groups and developing NPCs are world
+    # content: they do not grow with play, so they are returned whole. World pulses do grow,
+    # without bound, and this is a per-scene call — so only that one is capped, at the 40 it
+    # has always used, and what it left out is reported rather than dropped silently.
+    limit = 40 if a.limit is None else a.limit
     if limit < 1:
-        fail("a society query needs a positive --limit", "--limit 25, or --limit 500 to see everything")
+        fail("a society query needs a positive --limit", "--limit 40, or --limit 500 for the lot")
 
-    sections = {
+    complete = {
         "properties": ("SELECT * FROM properties" + clause + " ORDER BY place,name", params),
         "households": ("SELECT * FROM households" + clause + " ORDER BY place,surname", params),
         "businesses": ("SELECT * FROM businesses" + clause + " ORDER BY place,name", params),
@@ -990,25 +991,22 @@ def cmd_society(con, a):
         "people": ("SELECT nd.*,n.name,n.loc,n.disposition FROM npc_development nd "
                    "JOIN npcs n ON n.id=nd.npc " +
                    ("WHERE n.loc LIKE ? " if place else "") + "ORDER BY n.loc,n.name", params),
-        "recent_world_motion": ("SELECT * FROM world_pulses" + clause +
-                                " ORDER BY day DESC,id DESC", params),
     }
     payload = {"ok": True, "place": a.place}
-    counts, omitted = {}, {}
-    for name, (sql, sql_params) in sections.items():
-        found = rows(con, sql, sql_params)
-        counts[name] = len(found)
-        if len(found) > limit:
-            omitted[name] = len(found) - limit
-            found = found[:limit]
-        payload[name] = found
+    counts = {}
+    for name, (sql, sql_params) in complete.items():
+        payload[name] = rows(con, sql, sql_params)
+        counts[name] = len(payload[name])
+
+    pulses = rows(con, "SELECT * FROM world_pulses" + clause + " ORDER BY day DESC,id DESC", params)
+    counts["recent_world_motion"] = len(pulses)
+    payload["recent_world_motion"] = pulses[:limit]
     payload["counts"] = counts
-    payload["shown_per_section"] = limit
-    if omitted:
-        payload["omitted_for_size"] = omitted
+    if len(pulses) > limit:
+        payload["omitted_for_size"] = {"recent_world_motion": len(pulses) - limit}
         payload["omitted_note"] = (
-            "Sections above are truncated to --limit. Narrow the scene with --place, or raise "
-            "--limit, before treating any list here as complete.")
+            f"Showing the {limit} most recent world pulses of {len(pulses)}. Raise --limit or "
+            "narrow with --place before treating the list as the whole history.")
     payload["note"] = ("These actors have property, pressure, agendas and development "
                        "independent of the player.")
     out(payload)
