@@ -250,7 +250,11 @@ if "--quick" not in sys.argv:
         r = subprocess.run([sys.executable] + script, capture_output=True, text=True,
                            cwd=ROOT, env=env)
         if r.returncode != 0:
-            FAILURES.append(f"TOOL FAILED {label}: {r.stdout[-200:]}{r.stderr[-200:]}")
+            # the tail of stdout is usually a wall of passes; lead with what actually broke
+            lines = [ln for ln in r.stdout.splitlines()
+                     if any(word in ln for word in ("FAIL", "ERROR", "Error", "error"))]
+            detail = "\n      ".join(lines[:8]) or r.stdout[-200:]
+            FAILURES.append(f"TOOL FAILED {label}:\n      {detail}{r.stderr[-400:]}")
         elif "Traceback" in r.stderr:
             FAILURES.append(f"TOOL TRACEBACK {label}")
         else:

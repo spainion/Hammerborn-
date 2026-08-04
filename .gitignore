@@ -14,3 +14,6 @@ venv/
 wandering-age.zip
 book/*.pdf
 book/*.epub
+
+# agent worktrees and local session state
+.claude/

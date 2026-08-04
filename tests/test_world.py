@@ -6,6 +6,7 @@ import subprocess
 import json
 import shutil
 import tempfile
+import re
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "src"))
@@ -285,6 +286,20 @@ def test_forge_suggests_real_gaps():
             assert key in g, f"gap entry missing '{key}'"
 
 
+def test_forge_argument_errors_keep_the_json_contract():
+    """A bad flag is an error like any other: JSON on stdout, exit 1, nothing on stderr."""
+    env = dict(os.environ)
+    env["PYTHONPATH"] = os.path.join(ROOT, "src") + os.pathsep + env.get("PYTHONPATH", "")
+    for args in (["define", "--table", "cities", "--data", "{}", "--bogus"],
+                 ["not_a_forge_command"]):
+        r = subprocess.run([sys.executable, "-m", "wandering_age.api", "forge", *args],
+                           capture_output=True, text=True, env=env, cwd=ROOT)
+        assert r.returncode == 1, f"forge {args} exited {r.returncode}, not 1"
+        assert not r.stderr, f"forge {args} wrote bare usage text to stderr: {r.stderr!r}"
+        d = json.loads(r.stdout)
+        assert d["ok"] is False and d["error"] and d["hint"]
+
+
 def test_forge_logs_provenance():
     d, _ = _forge("history", "--limit", "5")
     assert "changes" in d
@@ -441,6 +456,43 @@ def test_environment_modifiers_stack():
     d, _ = _api("situation", "at dusk in heavy ash haze")
     env = [m for m in d["inferred_modifiers"] if m["category"] == "environment"]
     assert len(env) >= 2, "light and haze should both apply; they are independent"
+
+
+def test_situation_declares_when_the_skill_was_only_assumed():
+    """A social scene read as gunplay carries ranged penalties; say so, do not hide it."""
+    social, _ = _api("situation", "Vell will not meet my eye and the whole hold is listening")
+    assert social.get("skill_assumed") is True, "an assumed skill was not declared as one"
+    assert social.get("assumption") and social["skill"] == "gunplay"
+    stated, _ = _api("situation", "the same room, but I am talking", "--skill", "negotiate")
+    assert stated.get("skill_assumed") is False and "assumption" not in stated
+
+
+def test_situation_suggests_a_command_that_reproduces_its_own_reading():
+    """apply_with must not truncate the description it was given: the command it prints
+    has to yield the same modifier total as the reading that printed it."""
+    scene = ("I am working on the choke valve with no proper tools while the deck pitches "
+             "and I must navigate the boiler pipework by memory in the dark")
+    reading, _ = _api("situation", scene, "--skill", "engineering")
+    assert scene in reading["apply_with"], "the suggested command truncated the scene"
+    args = __import__("shlex").split(reading["apply_with"])[2:]   # drop 'wa api'
+    faithful, code = _api(*args)
+    assert code == 0 and faithful["modifier_total"] == sum(p["value"] for p in faithful["breakdown"])
+    truncated, _ = _api("resolve", "--skill", "engineering", "--situation", scene[:60],
+                        "--mods", ",".join(m["modifier"] for m in reading["inferred_modifiers"]))
+    assert faithful["modifier_total"] != truncated["modifier_total"], \
+        "this scene no longer distinguishes a full description from a clipped one"
+
+
+def test_named_modifiers_must_suit_the_kind_of_check():
+    """applies_to is a claim about meaning: a ranged cover bonus is not a social modifier."""
+    d, code = _api("resolve", "--skill", "negotiate", "--mods", "cover_heavy")
+    assert code == 0
+    assert not any("cover_heavy" in p["source"] for p in d["breakdown"]), \
+        "a ranged cover modifier was applied to a social check"
+    assert [m["id"] for m in d["mismatched_modifiers"]] == ["cover_heavy"]
+    assert d["mismatched_modifiers"][0]["applies_to"] == "ranged"
+    ok, _ = _api("resolve", "--skill", "negotiate", "--mods", "target_unaware")
+    assert "mismatched_modifiers" not in ok, "'any' modifiers must still apply"
 
 
 def test_identity_effects_reach_the_roll():
@@ -656,12 +708,15 @@ def test_survival_clocks_impose_real_penalties():
 
 def test_time_passing_advances_needs():
     before, _ = _api("vitals")
+    hp_before, _ = _api("state")
     _api("elapse", "--hours", "6", "--commit")
     after, _ = _api("vitals")
     assert after["thirst"]["hours"] > before["thirst"]["hours"]
     assert after["fatigue"]["hours_awake"] > before["fatigue"]["hours_awake"]
     con = connect()
-    for k, v in (("hours_awake", before["fatigue"]["hours_awake"]),
+    # the elapsed hours cost blood as well as water; put the campaign back as it was
+    for k, v in (("hp", hp_before["vitals"]["hp"]),
+                 ("hours_awake", before["fatigue"]["hours_awake"]),
                  ("thirst_hours", before["thirst"]["hours"]),
                  ("hunger_hours", before["hunger"]["hours"])):
         con.execute("UPDATE save SET value=? WHERE key=?", (str(v), k))
@@ -953,6 +1008,14 @@ def test_generated_people_have_a_want_and_a_secret():
         assert d["wants"], "a generated person wants nothing"
         assert d["withholds"], "a generated person has no secret, so no scene"
         assert d["tell"]
+
+
+def test_person_refuses_an_unknown_culture_with_the_right_exit_code():
+    """'wa api city' names the faction, so 'technocrats' is what a GM will type."""
+    d, code = _api("person", "--culture", "technocrats")
+    assert code == 1, "a refusal that exits 0 lies to every caller that checks the code"
+    assert d["ok"] is False
+    assert "technocrat_born" in d["hint"] and "did you mean" in d["hint"]
 
 
 def test_name_pools_cover_every_culture_with_a_voice():
@@ -1323,6 +1386,663 @@ def test_living_society_covers_ownership_families_politics_and_new_city_types():
     con.close()
 
 
+def test_time_accumulates_across_short_elapses():
+    """A session paced in six-hour blocks must still reach tomorrow."""
+    with tempfile.TemporaryDirectory() as tmp:
+        db = os.path.join(tmp, "calendar.db")
+        shutil.copy(os.path.join(ROOT, "db", "wandering_age.db"), db)
+        env = dict(os.environ, WANDERING_AGE_DB=db)
+
+        def call(*args):
+            proc = subprocess.run([sys.executable, os.path.join(ROOT, "wa"), "api", *args],
+                                  cwd=ROOT, env=env, capture_output=True, text=True)
+            return json.loads(proc.stdout)
+
+        start = call("state")["day"]
+        for _ in range(8):  # 8 x 6h = 48h = exactly two days
+            call("elapse", "--hours", "6", "--commit")
+        assert call("state")["day"] == start + 2, "short elapses never advanced the calendar"
+
+        # and a single long elapse still behaves
+        far = call("elapse", "--hours", "48", "--commit")
+        assert far["calendar"]["days_advanced"] == 2, far["calendar"]
+
+
+def test_scene_cues_match_whole_words_only():
+    """A bare substring made "priced" read as ice underfoot on a negotiation."""
+    for text in ("we agree a price and she signs the invoice",
+                 "I lie about the numbers",
+                 "I cross the ashflats",
+                 "she gritted her teeth and signed"):
+        inferred, code = _api("situation", "--skill", "negotiate", text)
+        assert code == 0
+        assert inferred["inferred_modifiers"] == [], (text, inferred["inferred_modifiers"])
+
+    # the documented example must still infer exactly what CLAUDE.md says it does
+    scene, code = _api("situation", "Firing from the crawler at dusk at a man running "
+                                    "behind waist-high crates, ash haze everywhere")
+    assert code == 0
+    assert {m["modifier"] for m in scene["inferred_modifiers"]} == {
+        "from_vehicle", "target_running", "cover_partial", "ash_haze", "light_dim"}
+
+
+def test_mercy_never_makes_a_character_crueller():
+    """The direction lives in the scale; an act of mercy must move cruelty downward."""
+    from wandering_age.mechanics import AXIS_SCALES, axis_movements
+    current = {axis: 50 for scales in AXIS_SCALES.values() for axis, _ in scales}
+    for category, scales in AXIS_SCALES.items():
+        moved = {m["axis"]: m["delta"] for m in axis_movements(category, 10, current)}
+        for axis, scale in scales:
+            if scale < 0:
+                assert moved[axis] < 0, f"{category}/{axis} should fall, moved {moved[axis]}"
+            elif scale > 0:
+                assert moved[axis] > 0, f"{category}/{axis} should rise, moved {moved[axis]}"
+
+    result, code = _api("act", "--act", "show_mercy", "--victim", "a beaten scavenger")
+    assert code == 0
+    cruelty = next(m for m in result["axis_movements"] if m["axis"] == "cruelty")
+    assert cruelty["delta"] < 0, f"sparing someone raised cruelty: {cruelty}"
+
+
+def test_every_rolling_command_applies_the_same_automatic_penalties():
+    """`roll`, `skill`, `attack`, `resolve` and `shoot` are one body under one set of conditions."""
+    with tempfile.TemporaryDirectory() as tmp:
+        db = os.path.join(tmp, "penalties.db")
+        shutil.copy(os.path.join(ROOT, "db", "wandering_age.db"), db)
+        env = dict(os.environ, WANDERING_AGE_DB=db)
+
+        def call(*args):
+            proc = subprocess.run([sys.executable, os.path.join(ROOT, "wa"), "api", *args],
+                                  cwd=ROOT, env=env, capture_output=True, text=True)
+            return json.loads(proc.stdout)
+
+        call("wound", "--location", "thigh", "--mechanism", "gunshot", "--commit")
+        con = __import__("sqlite3").connect(db)
+        con.execute("UPDATE save SET value='40' WHERE key='sanity'")
+        con.commit()
+        con.close()
+
+        def total(payload):
+            return sum(p["value"] for p in payload.get("automatic_penalties", []))
+
+        # bleeding and survival reach every command; the sanity band's is specifically ranged
+        bare = call("roll", "--attr", "perception", "--dc", "12")
+        assert total(bare) < 0, bare
+        sources = {p["source"] for p in bare["automatic_penalties"]}
+        assert any("bleeding" in s for s in sources) and any("survival" in s for s in sources)
+
+        ranged = [call("skill", "--skill", "gunplay", "--dc", "12"),
+                  call("resolve", "--skill", "gunplay", "--dc", "12"),
+                  call("attack", "--zone", "throat", "--skill", "gunplay")]
+        totals = [total(p) for p in ranged]
+        assert len(set(totals)) == 1, f"ranged commands disagreed: {totals}"
+        assert totals[0] < total(bare), "the sanity band's ranged penalty never reached the roll"
+
+
+def test_a_club_does_not_inflict_a_gunshot_wound():
+    """Where a structure offers alternatives, the weapon that struck it decides which."""
+    def wounds_from(weapon, tries=25):
+        found = set()
+        for _ in range(tries):
+            payload, _ = _api("shoot", "--weapon", weapon, "--distance", "1", "--zone", "cranium")
+            wound = (payload.get("wound") or {}).get("id")
+            if wound:  # a miss carries no wound
+                found.add(wound)
+        return found
+
+    blunt = wounds_from("cudgel")
+    assert blunt, "no cudgel blow ever landed, so nothing was tested"
+    assert blunt == {"skull_blunt"}, blunt
+    ballistic = wounds_from("slug_revolver")
+    assert ballistic, "no shot ever landed, so nothing was tested"
+    assert ballistic == {"skull_pen"}, ballistic
+
+
+def test_thirst_can_be_relieved_and_kills_when_it_is_not():
+    """Needs only ever rose and never cost anything; both halves of that were broken."""
+    with tempfile.TemporaryDirectory() as tmp:
+        db = os.path.join(tmp, "thirst.db")
+        shutil.copy(os.path.join(ROOT, "db", "wandering_age.db"), db)
+        env = dict(os.environ, WANDERING_AGE_DB=db)
+
+        def call(*args):
+            proc = subprocess.run([sys.executable, os.path.join(ROOT, "wa"), "api", *args],
+                                  cwd=ROOT, env=env, capture_output=True, text=True)
+            return json.loads(proc.stdout), proc.returncode
+
+        drunk, code = call("consume", "--water", "--food", "--commit", "--source", "a condenser tap")
+        assert code == 0 and all(c["hours_after"] == 0 for c in drunk["consumed"])
+        vitals, _ = call("vitals")
+        assert vitals["thirst"]["name"] == "Watered" and vitals["hunger"]["name"] == "Fed"
+
+        charged, died = False, False
+        for _ in range(16):
+            elapsed, _ = call("elapse", "--hours", "12", "--commit")
+            if not elapsed.get("ok"):
+                break
+            charged = charged or any("thirst" in str(e.get("condition", "")) and e.get("hp_lost")
+                                     for e in elapsed["events"])
+            state, _ = call("state")
+            if state.get("dead"):
+                died = True
+                break
+        assert charged, "thirst never cost a hit point despite its band declaring a rate"
+        assert died, "a character never dies of thirst"
+
+    nothing, code = _api("consume")
+    assert code == 1 and nothing["ok"] is False
+
+
+def test_a_declared_limit_holds_however_well_the_die_lands():
+    """A limit is the GM's judgement that the result is unavailable. The roll cannot repeal it."""
+    # DC 1 against a trained skill: the roll will almost always beat it
+    for limit, expected in (("physics", {"impossible"}),
+                            ("ability", {"failure", "fumble"}),
+                            ("knowledge", {"failure", "fumble"})):
+        seen_rolled_success = False
+        for _ in range(12):
+            result, code = _api(
+                "turn", "--action", "I lift the entire crawler over my head",
+                "--skill", "engineering", "--dc", "1", "--limit", limit,
+                "--risk", "lethal", "--consequence", "bodily")
+            assert code == 0, result
+            assessment = result["resolution"]["attempt_assessment"]
+            assert result["resolution"]["outcome"] in expected, (limit, assessment)
+            # the attempt still happens, but the declared result never does
+            assert assessment["declared_action_allowed"] is True
+            assert assessment["declared_result_possible"] is False, (limit, assessment)
+            assert assessment["reason"], (limit, assessment)
+            if assessment["rolled_outcome"] in ("success", "critical"):
+                seen_rolled_success = True
+        assert seen_rolled_success, (
+            f"{limit}: DC 1 never rolled a success, so the ceiling was never actually tested")
+
+    # with no limit declared, the same roll succeeds normally
+    unlimited, code = _api("turn", "--action", "I tighten the coupling",
+                           "--skill", "engineering", "--dc", "1")
+    assert code == 0
+    assert unlimited["resolution"]["attempt_assessment"]["declared_result_possible"] is True
+
+
+def test_local_verify_runs_the_real_workflow_and_can_actually_fail():
+    """`wa verify` is the CI guarantee without a hosted runner, so it must not be a rubber stamp."""
+    verify = os.path.join(ROOT, "tools", "verify.py")
+
+    # it reads the real workflow, and lists every step the workflow declares
+    listed = subprocess.run([sys.executable, verify, "--list"], cwd=ROOT,
+                            capture_output=True, text=True)
+    assert listed.returncode == 0, listed.stderr
+    with open(os.path.join(ROOT, ".github", "workflows", "ci.yml"), encoding="utf-8") as fh:
+        workflow = fh.read()
+    declared = re.findall(r"^\s+- name: (.+)$", workflow, re.M)
+    assert declared, "the workflow declares no named steps"
+    for name in declared:
+        assert name.strip() in listed.stdout, f"verify does not know about step {name!r}"
+
+    with tempfile.TemporaryDirectory() as tmp:
+        def run_workflow(body, *extra):
+            path = os.path.join(tmp, "wf.yml")
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(body)
+            return subprocess.run([sys.executable, verify, "--workflow", path, *extra],
+                                  cwd=ROOT, capture_output=True, text=True)
+
+        passing = run_workflow(
+            "name: t\non: [push]\njobs:\n  j:\n    runs-on: ubuntu-latest\n    steps:\n"
+            "      - name: easy\n        run: true\n")
+        assert passing.returncode == 0 and "1/1" in passing.stdout, passing.stdout[-400:]
+
+        # a failing step must fail the run, be named, and stop the sequence
+        failing = run_workflow(
+            "name: t\non: [push]\njobs:\n  j:\n    runs-on: ubuntu-latest\n    steps:\n"
+            "      - name: easy\n        run: true\n"
+            "      - name: doomed\n        run: echo boom >&2; exit 3\n"
+            "      - name: unreached\n        run: true\n")
+        assert failing.returncode == 1, failing.stdout[-400:]
+        assert "doomed" in failing.stdout and "exit 3" in failing.stdout
+        assert "not reached" in failing.stdout
+
+        # a multi-line block step runs every line, and a failure anywhere in it counts
+        block = run_workflow(
+            "name: t\non: [push]\njobs:\n  j:\n    runs-on: ubuntu-latest\n    steps:\n"
+            "      - name: block\n        run: |\n          true\n          exit 4\n")
+        assert block.returncode == 1 and "block" in block.stdout, block.stdout[-400:]
+
+        # an unreadable workflow is an error, never a silent pass
+        broken = run_workflow(
+            "name: t\non: [push]\njobs:\n  j:\n    runs-on: ubuntu-latest\n    steps:\n"
+            "      - name: nothing-to-do\n        with: {}\n")
+        assert broken.returncode == 2, broken.stdout[-300:]
+
+
+def test_getting_worse_never_makes_a_character_mechanically_better():
+    """The final band of a track describes collapse, not a modifier. It must not weigh nothing."""
+    with tempfile.TemporaryDirectory() as tmp:
+        db = os.path.join(tmp, "decline.db")
+        shutil.copy(os.path.join(ROOT, "db", "wandering_age.db"), db)
+        env = dict(os.environ, WANDERING_AGE_DB=db)
+
+        def call(*args):
+            proc = subprocess.run([sys.executable, os.path.join(ROOT, "wa"), "api", *args],
+                                  cwd=ROOT, env=env, capture_output=True, text=True)
+            return json.loads(proc.stdout)
+
+        # This is about the shape of the penalty curve, so the character has to live long
+        # enough to reach the far end of it: an untreated bleed plus a thirst clock would
+        # kill them somewhere around Failing, well before Collapse and Terminal.
+        con = __import__("sqlite3").connect(db)
+        con.execute("DELETE FROM active_conditions")
+        con.execute("UPDATE save SET value='400' WHERE key='hp'")
+        con.commit()
+        con.close()
+
+        # survival: fatigue, thirst and hunger all worsen together
+        applied, incapacitated = [], False
+        for _ in range(14):
+            call("elapse", "--hours", "12", "--commit")
+            vitals = call("vitals")
+            if not vitals.get("ok"):
+                break
+            applied.append(vitals["worst_single_penalty"])
+            incapacitated = incapacitated or bool(vitals.get("incapacitated"))
+        assert len(applied) > 5, applied
+        for earlier, later in zip(applied, applied[1:]):
+            assert later <= earlier, f"survival got gentler as the character worsened: {applied}"
+        assert applied[-1] < 0, applied
+        assert incapacitated, "collapse and terminal thirst were never reported as incapacitating"
+
+        # sanity: Psychotic and Lost are worse than Insane and must not shoot better.
+        # The thirst above is now lethal, so put the character back on their feet first —
+        # a corpse is refused, which would test nothing.
+        con = __import__("sqlite3").connect(db)
+        con.execute("UPDATE save SET value='20' WHERE key='hp'")
+        con.execute("UPDATE save SET value='0' WHERE key='thirst_hours'")
+        con.execute("UPDATE save SET value='0' WHERE key='hunger_hours'")
+        con.commit()
+        penalties = []
+        for value in (95, 70, 55, 40, 20, 0):
+            con.execute("UPDATE save SET value=? WHERE key='sanity'", (str(value),))
+            con.commit()
+            resolved = call("resolve", "--skill", "gunplay", "--dc", "11")
+            penalties.append(sum(p["value"] for p in resolved["automatic_penalties"]
+                                 if "band" in p["source"]))
+        con.close()
+        for earlier, later in zip(penalties, penalties[1:]):
+            assert later <= earlier, f"a worse sanity band was gentler: {penalties}"
+        assert penalties[-1] < 0, penalties
+
+
+def test_a_turn_never_reports_success_without_resolving_what_was_asked():
+    """A GM reading ok:true must never narrate an outcome the engine did not determine."""
+    # a DC was requested but nothing would be rolled without a skill
+    d, code = _api("turn", "--action", "I scan the ridge line", "--dc", "11")
+    assert code == 1 and d["ok"] is False and "nothing would be rolled" in d["error"]
+
+    # --attribute alone only steers skill learning; it never resolves a turn
+    d, code = _api("turn", "--action", "I scan the ridge line",
+                   "--attribute", "perception", "--dc", "11")
+    assert code == 1 and d["ok"] is False
+
+    # an attribute is not a skill, and must not be proposed as a new one
+    d, code = _api("turn", "--action", "I scan the ridge line", "--skill", "perception", "--dc", "11")
+    assert code == 1 and "is an attribute, not a skill" in d["error"]
+    assert "adaptive_expansion" not in d, "the engine offered to invent a skill named after an attribute"
+    assert "roll --attr perception" in d["hint"]
+
+    # narration-only turns are still legitimate, and still say nothing was tested
+    d, code = _api("turn", "--action", "I sit against the rail and breathe")
+    assert code == 0 and d["ok"] and d["resolution"] is None
+
+    # and a real skill still resolves
+    d, code = _api("turn", "--action", "I cut the valve free", "--skill", "engineering", "--dc", "11")
+    assert code == 0 and d["resolution"] and d["resolution"]["outcome"]
+
+
+def test_society_returns_world_content_whole_and_only_caps_what_grows():
+    """Only world pulses accumulate with play. Everything else must come back complete."""
+    STATIC = ("properties", "households", "businesses", "politics", "groups", "people")
+    default, code = _api("society")
+    assert code == 0 and default["ok"]
+    for section in STATIC:
+        assert len(default[section]) == default["counts"][section], (
+            f"{section} was truncated, but it does not grow with play")
+
+    with tempfile.TemporaryDirectory() as tmp:
+        db = os.path.join(tmp, "society_growth.db")
+        shutil.copy(os.path.join(ROOT, "db", "wandering_age.db"), db)
+        env = dict(os.environ, WANDERING_AGE_DB=db)
+
+        def call(*args):
+            proc = subprocess.run([sys.executable, os.path.join(ROOT, "wa"), "api", *args],
+                                  cwd=ROOT, env=env, capture_output=True, text=True)
+            return json.loads(proc.stdout), proc.returncode
+
+        before, _ = call("society")
+        for _ in range(4):
+            call("elapse", "--hours", "192", "--commit")
+        after, code = call("society")
+        assert code == 0
+        # the structural sections are unmoved by play; only world motion accumulates
+        for section in STATIC:
+            assert after["counts"][section] == before["counts"][section], section
+            assert len(after[section]) == after["counts"][section], f"{section} truncated"
+        assert after["counts"]["recent_world_motion"] > before["counts"]["recent_world_motion"]
+
+        # the growing section is capped, and says what it left out
+        assert len(after["recent_world_motion"]) <= 40
+        if after["counts"]["recent_world_motion"] > 40:
+            assert after["omitted_for_size"]["recent_world_motion"] == (
+                after["counts"]["recent_world_motion"] - 40)
+            assert "--limit" in after["omitted_note"]
+
+        raised, code = call("society", "--limit", "500")
+        assert code == 0
+        assert len(raised["recent_world_motion"]) == raised["counts"]["recent_world_motion"]
+        assert "omitted_for_size" not in raised
+
+    bad, code = _api("society", "--limit", "0")
+    assert code == 1 and bad["ok"] is False
+
+
+def test_console_writes_leave_the_world_auditable():
+    """Every documented console write must keep the invariants the audit enforces."""
+    with tempfile.TemporaryDirectory() as tmp:
+        db = os.path.join(tmp, "console_writes.db")
+        shutil.copy(os.path.join(ROOT, "db", "wandering_age.db"), db)
+        env = dict(os.environ, WANDERING_AGE_DB=db)
+
+        def wa(*args):
+            proc = subprocess.run([sys.executable, os.path.join(ROOT, "wa"), *args],
+                                  cwd=ROOT, env=env, capture_output=True, text=True)
+            assert "Traceback" not in proc.stderr, f"wa {' '.join(args)}: {proc.stderr[-300:]}"
+            return proc
+
+        # add-npc names its columns, so a new column on npcs cannot break it again
+        assert wa("add-npc", "tester|Tester|alive|Cragmaw|neutral|a note").returncode == 0
+        con = __import__("sqlite3").connect(db)
+        row = con.execute("SELECT name,loc,note FROM npcs WHERE id='tester'").fetchone()
+        con.close()
+        assert row == ("Tester", "Cragmaw", "a note")
+
+        # standing is bounded; the audit rejects anything outside -100..100
+        for _ in range(4):
+            wa("rep", "cinderkin", "-60")
+        wa("rep", "cinderkin", "500")
+        con = __import__("sqlite3").connect(db)
+        rep = con.execute("SELECT player_rep FROM factions WHERE id='cinderkin'").fetchone()[0]
+        con.close()
+        assert -100 <= rep <= 100, f"rep drifted out of range: {rep}"
+
+        unknown = wa("rep", "nosuchfaction", "-5")
+        assert unknown.returncode == 1 and "no faction matching" in unknown.stdout
+
+        # the console must honour the same permadeath the JSON API enforces
+        con = __import__("sqlite3").connect(db)
+        con.execute("UPDATE save SET value='0' WHERE key='hp'")
+        con.commit()
+        con.close()
+        for command in (("rest",), ("heal", "5"), ("roll", "perception", "10"),
+                        ("skill", "gunplay", "11"), ("travel", "ashflats"), ("xp", "5")):
+            refused = wa(*command)
+            assert refused.returncode == 1, f"wa {command[0]} ran for a corpse"
+            assert "zero hit points" in refused.stdout, refused.stdout[:120]
+        con = __import__("sqlite3").connect(db)
+        hp = int(con.execute("SELECT value FROM save WHERE key='hp'").fetchone()[0])
+        con.close()
+        assert hp == 0, f"the console resurrected the character to {hp}"
+        # recording the death stays possible
+        assert wa("status").returncode == 0 and wa("day", "1").returncode == 0
+
+        audited = subprocess.run([sys.executable, os.path.join(ROOT, "tools", "audit.py")],
+                                 cwd=ROOT, env=env, capture_output=True, text=True)
+        assert audited.returncode == 0, audited.stdout[-500:]
+
+
+def test_grow_refuses_writes_that_would_break_the_world():
+    """`wa grow` is the documented mid-session path; it must not corrupt canon silently."""
+    with tempfile.TemporaryDirectory() as tmp:
+        db = os.path.join(tmp, "grow.db")
+        shutil.copy(os.path.join(ROOT, "db", "wandering_age.db"), db)
+        env = dict(os.environ, WANDERING_AGE_DB=db)
+
+        def grow(*args):
+            return subprocess.run([sys.executable, os.path.join(ROOT, "wa"), "grow", *args],
+                                  cwd=ROOT, env=env, capture_output=True, text=True)
+
+        # references the audit enforces are checked before the write, with valid values offered
+        for args, wanted in (
+                (("wound", "vent_burn|lung|thermal|severe|3|a|b|c|d"), "anatomical location"),
+                (("wound", "vent_burn|chest|thermal|mild|3|a|b|c|d"), "severity"),
+                (("tech", "scrubber|guild|S|filtration|p|e|w|common|40"), "faction"),
+                (("weigh", "culture", "nowhere_folk", "kill_stranger", "2.0", "x"), "culture"),
+                (("weigh", "coven", "skyborn", "kill_stranger", "2.0", "x"), "source type"),
+                (("weigh", "culture", "skyborn", "no_such_act", "2.0", "x"), "act")):
+            proc = grow(*args)
+            assert proc.returncode == 1, f"{args[0]} accepted a broken reference"
+            assert "refused" in proc.stderr and wanted in proc.stderr, proc.stderr
+
+        # existing canon is not silently replaced
+        clobber = grow("culture", "skyborn|Clobbered|nowhere|nothing||||")
+        assert clobber.returncode == 1 and "already exists" in clobber.stderr
+        con = __import__("sqlite3").connect(db)
+        creed = con.execute("SELECT creed FROM cultures WHERE id='skyborn'").fetchone()[0]
+        con.close()
+        assert creed != "nothing", "grow overwrote a core culture without being asked"
+        assert grow("culture", "skyborn|Deliberate|nowhere|on purpose||||",
+                    "--replace").returncode == 0
+
+        # a valid write still lands, and says what the new culture is still missing
+        made = grow("culture", "tide_born|Tide-born|drowned_coast|The water keeps its own|"
+                               "Killing ashore is no crime|The tide|Drowning a kinsman|On the shelf")
+        assert made.returncode == 0 and "added" in made.stdout
+        assert "no voice" in made.stdout and "no teachings" in made.stdout
+
+        valid = grow("wound", "vent_burn|chest|thermal|severe|3|Scalding|3 HP/round|Seal it|Drowns")
+        assert valid.returncode == 0, valid.stderr
+
+
+def test_saving_an_isolated_session_never_overwrites_the_canonical_dump():
+    """`wa save` on a --db session must write beside that database, not over the repo's truth."""
+    canonical_sql = os.path.join(ROOT, "db", "wandering_age.sql")
+    with open(canonical_sql, "rb") as dump_file:
+        before = dump_file.read()
+    with tempfile.TemporaryDirectory() as tmp:
+        isolated = os.path.join(tmp, "isolated.db")
+        shutil.copy(os.path.join(ROOT, "db", "wandering_age.db"), isolated)
+        for invocation, env in (
+                ([sys.executable, os.path.join(ROOT, "wa"), "save"],
+                 dict(os.environ, WANDERING_AGE_DB=isolated)),
+                ([sys.executable, os.path.join(ROOT, "wa"), "--db", isolated, "save"],
+                 {k: v for k, v in os.environ.items() if k != "WANDERING_AGE_DB"})):
+            proc = subprocess.run(invocation, cwd=ROOT, env=env,
+                                  capture_output=True, text=True)
+            assert proc.returncode == 0, proc.stderr
+            assert os.path.join(tmp, "isolated.sql") in proc.stdout, proc.stdout
+        with open(canonical_sql, "rb") as dump_file:
+            assert dump_file.read() == before, "an isolated save clobbered the canonical dump"
+        assert os.path.getsize(os.path.join(tmp, "isolated.sql")) > 0
+
+    from wandering_age.paths import DEFAULT_DB, SQL_DUMP, dump_path_for
+    assert dump_path_for(DEFAULT_DB) == SQL_DUMP
+    assert dump_path_for("/somewhere/else/play.db") == "/somewhere/else/play.sql"
+
+
+def test_forge_reports_a_blocked_revert_as_json_not_a_traceback():
+    """The forge speaks the same JSON contract as the rest of the API, failures included."""
+    with tempfile.TemporaryDirectory() as tmp:
+        db = os.path.join(tmp, "forge.db")
+        shutil.copy(os.path.join(ROOT, "db", "wandering_age.db"), db)
+        env = dict(os.environ, WANDERING_AGE_DB=db)
+
+        def call(*args):
+            proc = subprocess.run([sys.executable, os.path.join(ROOT, "wa"), "api", "forge", *args],
+                                  cwd=ROOT, env=env, capture_output=True, text=True)
+            assert "Traceback" not in proc.stderr, proc.stderr[-400:]
+            return json.loads(proc.stdout), proc.returncode
+
+        # a plain define/revert round trip still undoes cleanly
+        made, code = call("define", "--table", "modifier_cues", "--why", "regression",
+                          "--data", '{"modifier":"footing_treacherous",'
+                                    '"phrase":"slick with condenser runoff"}')
+        assert code == 0 and made["ok"]
+        undone, code = call("revert")
+        assert code == 0 and undone["ok"]
+        con = __import__("sqlite3").connect(db)
+        assert not con.execute("SELECT 1 FROM modifier_cues WHERE phrase=?",
+                               ("slick with condenser runoff",)).fetchone()
+        con.close()
+
+        # a skill learned mid-session is referenced by its progression rows; undoing it
+        # would break integrity, and that must arrive as a structured refusal
+        learned = subprocess.run(
+            [sys.executable, os.path.join(ROOT, "wa"), "api", "turn", "--action",
+             "I decode tread knocks through the hull", "--skill", "hull_sign",
+             "--learn", "--commit"], cwd=ROOT, env=env, capture_output=True, text=True)
+        assert learned.returncode == 0
+        blocked, code = call("revert")
+        assert code == 1 and blocked["ok"] is False
+        assert "integrity" in blocked["error"] and blocked["hint"]
+
+        empty = __import__("sqlite3").connect(db)
+        empty.execute("DELETE FROM forge_log")
+        empty.commit()
+        empty.close()
+        nothing, code = call("revert")
+        assert code == 1 and nothing["error"] == "nothing to undo"
+
+
+def test_console_answers_a_missing_argument_with_usage_not_a_traceback():
+    """The play console is a human interface; it must not answer a typo with a stack trace."""
+    with tempfile.TemporaryDirectory() as tmp:
+        db = os.path.join(tmp, "console.db")
+        shutil.copy(os.path.join(ROOT, "db", "wandering_age.db"), db)
+        env = dict(os.environ, WANDERING_AGE_DB=db)
+        for command in ("roll", "check", "encounter", "hurt", "heal", "sanity", "morality",
+                        "omega", "item", "drop", "threat", "rep", "skill", "attack",
+                        "condition", "enemy", "travel", "region", "market", "xp",
+                        "train", "repair"):
+            proc = subprocess.run([sys.executable, os.path.join(ROOT, "wa"), command],
+                                  cwd=ROOT, env=env, capture_output=True, text=True)
+            assert "Traceback" not in proc.stderr, f"wa {command} raised instead of explaining"
+            assert proc.stdout.startswith(f"usage: wa {command} "), proc.stdout[:80]
+            assert proc.returncode == 1
+        # and the commands themselves still work when given what they ask for
+        worked = subprocess.run([sys.executable, os.path.join(ROOT, "wa"), "hurt", "2"],
+                                cwd=ROOT, env=env, capture_output=True, text=True)
+        assert worked.returncode == 0 and "HP" in worked.stdout
+
+
+def test_discover_matches_a_place_however_its_name_is_typed():
+    """'The Throat' and 'the_throat' are one place; a GM should not have to guess which."""
+    with tempfile.TemporaryDirectory() as tmp:
+        db = os.path.join(tmp, "discover_names.db")
+        shutil.copy(os.path.join(ROOT, "db", "wandering_age.db"), db)
+        env = dict(os.environ, WANDERING_AGE_DB=db)
+
+        def api(*args):
+            proc = subprocess.run([sys.executable, os.path.join(ROOT, "wa"), "api", *args],
+                                  cwd=ROOT, env=env, capture_output=True, text=True)
+            return proc.returncode, json.loads(proc.stdout)
+
+        for typed in ("The Throat", "the throat", "the_throat"):
+            code, d = api("discover", "--place", typed, "--update", "--commit")
+            assert code == 0 and d["place"] == "the_throat", f"'{typed}' did not resolve"
+        code, missing = api("discover", "--place", "a place that is not there")
+        assert code == 1 and "the_throat" in missing["hint"], \
+            "the refusal must name places that do exist"
+
+
+def test_discover_previews_and_never_silently_overwrites():
+    with tempfile.TemporaryDirectory() as tmp:
+        db = os.path.join(tmp, "discover.db")
+        shutil.copy(os.path.join(ROOT, "db", "wandering_age.db"), db)
+        env = dict(os.environ, WANDERING_AGE_DB=db)
+
+        def api(*args):
+            proc = subprocess.run([sys.executable, os.path.join(ROOT, "wa"), "api", *args],
+                                  cwd=ROOT, env=env, capture_output=True, text=True)
+            return proc.returncode, json.loads(proc.stdout)
+
+        def stored(place):
+            con = __import__("sqlite3").connect(db)
+            row = con.execute("SELECT day_found,how,notes FROM discoveries WHERE place=?",
+                              (place,)).fetchone()
+            con.close()
+            return row
+
+        code, preview = api("discover", "--place", "sorrow_dunes", "--how", "walked in")
+        assert code == 0 and preview["committed"] is False
+        assert stored("sorrow_dunes") is None, "discover wrote without --commit"
+
+        code, done = api("discover", "--place", "sorrow_dunes", "--how", "walked in",
+                         "--note", "The dunes sing at night.", "--commit")
+        assert code == 0 and done["committed"] is True
+        assert stored("sorrow_dunes") == (done["entry"]["day_found"], "walked in",
+                                          "The dunes sing at night.")
+
+        code, refused = api("discover", "--place", "sorrow_dunes", "--how", "arrived again",
+                            "--commit")
+        assert code == 1 and "--update" in refused["hint"], "a discovery was silently rewritten"
+        assert stored("sorrow_dunes")[1] == "walked in"
+
+        code, revised = api("discover", "--place", "sorrow_dunes", "--how", "arrived again",
+                            "--update", "--commit")
+        assert code == 0 and stored("sorrow_dunes")[1] == "arrived again"
+        assert stored("sorrow_dunes")[2] == "The dunes sing at night.", \
+            "revising how a place was found blanked what was known about it"
+
+
+def test_a_dead_character_cannot_go_on_playing():
+    """Permadeath is real: the engine refuses a corpse's action instead of resolving it."""
+    with tempfile.TemporaryDirectory() as tmp:
+        db = os.path.join(tmp, "death.db")
+        shutil.copy(os.path.join(ROOT, "db", "wandering_age.db"), db)
+        con = __import__("sqlite3").connect(db)
+        con.execute("UPDATE save SET value='0' WHERE key='hp'")
+        con.commit()
+        con.close()
+        env = dict(os.environ, WANDERING_AGE_DB=db)
+
+        def call(*args):
+            proc = subprocess.run([sys.executable, os.path.join(ROOT, "wa"), "api", *args],
+                                  cwd=ROOT, env=env, capture_output=True, text=True)
+            return json.loads(proc.stdout), proc.returncode
+
+        state, code = call("state")
+        assert code == 0 and state["dead"] is True
+
+        # nothing the character does resolves, and every refusal says how to continue
+        for action in (("roll", "--attr", "perception", "--dc", "10"),
+                       ("skill", "--skill", "gunplay", "--dc", "11"),
+                       ("shoot", "--weapon", "slug_revolver", "--distance", "8"),
+                       ("turn", "--action", "I stand up", "--skill", "gunplay", "--dc", "11"),
+                       ("sleep", "--hours", "8", "--commit"),
+                       ("travel", "--region", "ashflats", "--commit"),
+                       ("act", "--act", "kill_stranger", "--victim", "a scavenger", "--commit"),
+                       ("wound", "--location", "thigh", "--mechanism", "gunshot", "--commit")):
+            result, code = call(*action)
+            assert code == 1 and result["ok"] is False, f"{action[0]} resolved for a corpse"
+            assert "zero hit points" in result["error"] and "--successor" in result["hint"]
+
+        # but the death can still be narrated, and a successor rolled
+        for query in (("roster",), ("origins",), ("vitals",),
+                      ("act", "--act", "kill_stranger", "--victim", "a scavenger"),
+                      ("wound", "--location", "thigh", "--mechanism", "gunshot")):
+            result, code = call(*query)
+            assert code == 0 and result["ok"], f"{query[0]} refused when it should not be"
+
+        # treating a corpse is a crewmate's call, not the engine's, so the gate never blocks it
+        treated, _ = call("treat")
+        assert "zero hit points" not in str(treated.get("error", ""))
+
+        made, code = call("create", "--origin", "clan_walker", "--name", "Fen of the Ash Road",
+                          "--successor", "--commit", "--fate", "bled out on the flats",
+                          "--epitaph", "Shot a boy who had spared them.")
+        assert code == 0 and made["ok"]
+        resumed, code = call("roll", "--attr", "perception", "--dc", "10")
+        assert code == 0 and resumed["ok"], "the successor inherits a playable world"
+
+
 def test_society_evolves_during_real_elapsed_time_and_npcs_develop():
     with tempfile.TemporaryDirectory() as tmp:
         db = os.path.join(tmp, "society.db")
@@ -1372,6 +2092,272 @@ def test_property_transfer_refuses_an_owner_the_world_does_not_contain():
     con = __import__("sqlite3").connect(os.path.join(ROOT, "db", "wandering_age.db"))
     assert con.execute("SELECT owner_id FROM properties WHERE id='prop_silt_stall9'").fetchone()[0] == "mara_quill"
     con.close()
+
+
+def _isolated(name):
+    """A throwaway copy of the campaign, and an api() bound to it."""
+    tmp = tempfile.mkdtemp(prefix=f"wa_{name}_")
+    db = os.path.join(tmp, f"{name}.db")
+    shutil.copy(os.path.join(ROOT, "db", "wandering_age.db"), db)
+    env = dict(os.environ, WANDERING_AGE_DB=db)
+
+    def api(*args):
+        proc = subprocess.run([sys.executable, os.path.join(ROOT, "wa"), "api", *args],
+                              cwd=ROOT, env=env, capture_output=True, text=True)
+        return json.loads(proc.stdout), proc.returncode
+    return db, api, tmp
+
+
+def test_an_expired_clock_fires_once_and_stays_inside_its_clock():
+    """A hook that comes due is resolved, so the same feud is not narrated every day."""
+    db, api, tmp = _isolated("clocks")
+    try:
+        con = __import__("sqlite3").connect(db)
+        clock, elapsed = con.execute(
+            "SELECT clock_days,elapsed FROM hooks WHERE id='cinderkin_feud'").fetchone()
+        # this test is about clock expiry, not survival: eleven days of an untreated bleed
+        # and a thirst clock would kill the character before the hook ever came due
+        con.execute("DELETE FROM active_conditions")
+        con.execute("UPDATE save SET value='400' WHERE key='hp'")
+        con.commit()
+        con.close()
+        firings = []
+        for _ in range(clock - elapsed + 4):
+            # a day of world time now costs a day of water; drink, or the character dies
+            # of thirst partway through and `elapse` stops returning a calendar at all
+            api("consume", "--water", "--food", "--commit", "--source", "the rig's tank")
+            payload, code = api("elapse", "--hours", "24", "--commit")
+            assert code == 0 and "calendar" in payload, payload
+            firings += payload["calendar"]["expired_clocks"]
+        assert firings.count("cinderkin_feud") == 1, f"expiry re-fired: {firings}"
+        con = __import__("sqlite3").connect(db)
+        row = con.execute(
+            "SELECT elapsed,resolved FROM hooks WHERE id='cinderkin_feud'").fetchone()
+        overrun = con.execute("SELECT COUNT(*) FROM hooks WHERE clock_days IS NOT NULL "
+                              "AND elapsed > clock_days").fetchone()[0]
+        con.close()
+        assert row == (clock, 1), f"expired hook left unresolved: {row}"
+        assert overrun == 0, "a hook's elapsed ran past its own clock"
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_propagation_delays_are_read_as_written():
+    """Dice, ranges, weeks and 'immediate' must not all collapse onto the same day."""
+    db, api, tmp = _isolated("ripple")
+    try:
+        state, _ = api("state")
+        payload, code = api("ripple", "--subject", "wick", "--commit")
+        assert code == 0 and len(payload["queued"]) >= 8
+        due = {q["rule"]: q["due_day"] - state["day"] for q in payload["queued"]}
+        assert len(set(due.values())) > 1, f"every rule queued on the same day: {due}"
+        assert due["crew_scatter"] == 0, "an immediate consequence was delayed"
+        assert 3 <= due["kin_learn"] <= 8, f"kin_learn queued at +{due['kin_learn']}"
+        assert 3 <= due["witness_talks"] <= 7, f"witness_talks at +{due['witness_talks']}"
+        assert 1 <= due["bounty_posted"] <= 2, f"bounty_posted at +{due['bounty_posted']}"
+        assert due["city_eaten"] >= 7, f"a week-scale consequence at +{due['city_eaten']}"
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+    sys.path.insert(0, os.path.join(ROOT, "src"))
+    from wandering_age.api import propagation_delay
+    for text, lo, hi in (("1d6+2 days", 3, 8), ("3-7 days", 3, 7), ("1-2 days", 1, 2),
+                         ("immediate", 0, 0), ("1-3 weeks", 7, 21), ("1-4 weeks", 7, 28)):
+        seen = {propagation_delay(text)["days"] for _ in range(400)}
+        assert min(seen) >= lo and max(seen) <= hi, f"{text} produced {sorted(seen)}"
+        if lo != hi:
+            assert len(seen) > 1, f"{text} always returned the same delay"
+
+
+def test_ripple_refuses_an_event_no_rule_recognises():
+    result, code = _api("ripple", "--event", "a witness sees something they should not")
+    assert code == 1 and result["ok"] is False
+    assert "propagation" in result["error"] and "witness_talks" in result["hint"]
+    known, code = _api("ripple", "--event", "named character dies")
+    assert code == 0 and [r["id"] for r in known["rules"]] == ["kin_learn"]
+
+
+def test_scene_will_not_swallow_a_thread_the_world_does_not_have():
+    db, api, tmp = _isolated("scene")
+    try:
+        result, code = api("scene", "--summary", "Vell hailed over a relay and did not fire.",
+                           "--thread", "t_nonexistent", "--next-beat", "She calls again")
+        assert code == 1 and result["ok"] is False and "t_saboteur" in result["hint"]
+        con = __import__("sqlite3").connect(db)
+        assert con.execute("SELECT COUNT(*) FROM narrative_threads WHERE id='t_nonexistent'").fetchone()[0] == 0
+        scenes = con.execute("SELECT COUNT(*) FROM scene_log").fetchone()[0]
+        con.close()
+
+        opened, code = api("scene", "--summary", "Vell hailed over a relay and did not fire.",
+                           "--thread", "t_relay", "--new-thread", "--thread-title", "The relay call",
+                           "--next-beat", "She calls again")
+        assert code == 0 and opened["thread_opened"] == "t_relay"
+        con = __import__("sqlite3").connect(db)
+        assert con.execute("SELECT title,next_beat FROM narrative_threads WHERE id='t_relay'"
+                           ).fetchone() == ("The relay call", "She calls again")
+        assert con.execute("SELECT COUNT(*) FROM scene_log").fetchone()[0] == scenes + 1
+        con.close()
+
+        touched, code = api("scene", "--summary", "Vell names her dock and her hour.",
+                            "--thread", "t_saboteur", "--next-beat", "A neutral dock at dusk")
+        assert code == 0 and touched["thread"] == "t_saboteur" and not touched["thread_opened"]
+        con = __import__("sqlite3").connect(db)
+        beats = dict(con.execute("SELECT id,next_beat FROM narrative_threads"))
+        con.close()
+        assert beats["t_saboteur"] == "A neutral dock at dusk"
+        assert beats["t_sky"] != "A neutral dock at dusk", "a partial match touched other threads"
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+# ------------------------------------------------------------------ body and first aid
+#
+# Everything below writes, so it runs against a throwaway copy of the campaign.
+
+class _Scratch:
+    """A disposable copy of the campaign, driven through the JSON API."""
+
+    def __enter__(self):
+        self.dir = tempfile.mkdtemp(prefix="wa_body_")
+        self.db = os.path.join(self.dir, "scratch.db")
+        shutil.copy(os.path.join(ROOT, "db", "wandering_age.db"), self.db)
+        return self
+
+    def __exit__(self, *exc):
+        shutil.rmtree(self.dir, ignore_errors=True)
+        return False
+
+    def api(self, *args):
+        env = dict(os.environ, WANDERING_AGE_DB=self.db,
+                   PYTHONPATH=os.path.join(ROOT, "src") + os.pathsep + os.environ.get("PYTHONPATH", ""))
+        r = subprocess.run([sys.executable, "-m", "wandering_age.api", *args],
+                           capture_output=True, text=True, env=env, cwd=ROOT)
+        return json.loads(r.stdout), r.returncode
+
+    def sql(self, statement, params=()):
+        con = __import__("sqlite3").connect(self.db)
+        rows = con.execute(statement, params).fetchall()
+        con.commit()
+        con.close()
+        return rows
+
+    def save(self, key):
+        return self.sql("SELECT value FROM save WHERE key=?", (key,))[0][0]
+
+
+def test_committed_wound_costs_hit_points():
+    """A wound the game master commits must price itself; the GM may not guess the number."""
+    with _Scratch() as s:
+        before = int(s.save("hp"))
+        d, code = s.api("wound", "--location", "abdomen", "--mechanism", "gunshot", "--commit")
+        assert code == 0 and d["ok"]
+        damage = d["damage"]["damage"]
+        assert damage > 0, "a committed wound cost nothing"
+        assert damage >= d["wound"]["blood_rate"], "damage ignores the wound's own bleed rate"
+        assert int(s.save("hp")) == before - damage, "hit points did not follow the reported damage"
+
+
+def test_a_wound_the_tables_call_fatal_takes_the_whole_body():
+    with _Scratch() as s:
+        d, _ = s.api("wound", "--location", "skull", "--mechanism", "gunshot", "--commit")
+        assert d["wound"]["severity"] == "fatal" and d["damage"]["unsurvivable"]
+        assert int(s.save("hp")) == 0, "a fatal wound left the character standing"
+
+
+def test_wound_mechanism_is_validated_like_location():
+    with _Scratch() as s:
+        bad, code = s.api("wound", "--location", "chest", "--mechanism", "banana")
+        assert code == 1 and bad["ok"] is False
+        assert "valid" in bad["hint"] and "gunshot" in bad["hint"]
+        assert not s.sql("SELECT id FROM active_wounds"), "a refused mechanism still wounded someone"
+
+
+def test_a_blunt_blow_cannot_roll_a_fatal_penetrating_wound():
+    """mechanism='any' is a fallback for a gap, not a second roll that escalates severity."""
+    with _Scratch() as s:
+        for _ in range(15):
+            d, code = s.api("wound", "--location", "chest", "--mechanism", "blunt")
+            assert code == 0 and d["wound"]["mechanism"] == "blunt", d["wound"]
+        gap, _ = s.api("wound", "--location", "thigh", "--mechanism", "gunshot")
+        assert gap["wound"]["id"] == "femoral", "the fallback row is no longer reachable"
+
+
+def test_treat_can_clear_an_active_condition():
+    """bleeding, infection and sepsis must be curable by some command, or they are forever."""
+    with _Scratch() as s:
+        s.sql("UPDATE attributes SET score=40 WHERE attr='intelligence'")
+        assert s.sql("SELECT condition FROM active_conditions") == [("bleeding",)]
+        treated = None
+        for _ in range(30):
+            treated, code = s.api("treat", "--condition", "bleeding", "--commit")
+            assert code == 0, treated
+            if treated["committed"]:
+                break
+        assert treated and treated["committed"], "a skilled medic could not bind a bleed"
+        assert treated["dc"] == 11, "the DC did not come from the condition's own cure text"
+        assert not s.sql("SELECT condition FROM active_conditions"), "the condition survived treatment"
+
+
+def test_treat_refuses_a_wound_the_table_says_cannot_be_treated():
+    with _Scratch() as s:
+        s.sql("DELETE FROM active_conditions")
+        s.sql("INSERT INTO active_wounds(wound,location,day_taken) VALUES('heart_pen','chest',1)")
+        wound_id = s.sql("SELECT id FROM active_wounds")[0][0]
+        named, code = s.api("treat", "--id", str(wound_id), "--commit")
+        assert code == 1 and named["ok"] is False and "heart_pen" in named["error"]
+        auto, code = s.api("treat", "--commit")
+        assert code == 1 and "heart_pen" in auto["hint"]
+        assert s.sql("SELECT treated FROM active_wounds")[0][0] == 0, "an untreatable wound was treated"
+
+
+def test_failed_treatment_costs_the_patient_something():
+    with _Scratch() as s:
+        s.sql("DELETE FROM active_conditions")
+        s.sql("UPDATE attributes SET score=1 WHERE attr='intelligence'")
+        hit, _ = s.api("wound", "--location", "abdomen", "--mechanism", "gunshot", "--commit")
+        rate = hit["wound"]["blood_rate"]
+        failures = 0
+        for _ in range(20):
+            blood = int(s.save("blood_loss"))
+            attempt, code = s.api("treat", "--commit")
+            assert code == 0
+            if attempt["committed"]:
+                s.sql("UPDATE active_wounds SET treated=0")  # a lucky 20; keep rolling
+                continue
+            failures += 1
+            assert int(s.save("blood_loss")) == blood + rate, "failed first aid was free"
+            if failures >= 3:
+                break
+        assert failures >= 3, "the roll never failed; the retry cost went untested"
+
+
+def test_conditions_cost_hit_points_when_time_passes():
+    with _Scratch() as s:
+        s.sql("UPDATE save SET value='40' WHERE key='hp'")
+        before = int(s.save("hp"))
+        d, code = s.api("elapse", "--hours", "24", "--commit")
+        assert code == 0
+        charged = [e for e in d["events"] if e.get("condition") == "bleeding" and "hp_lost" in e]
+        assert charged, "an active bleed cost nothing over a full day"
+        assert charged[0]["hp_lost"] > 0 and "1 per scene" in charged[0]["per"]
+        # thirst charges over the same day, so the loss is the sum of everything the
+        # elapse reported, not this one condition alone
+        billed = sum(e["hp_lost"] for e in d["events"] if "hp_lost" in e)
+        assert int(s.save("hp")) == before - billed, d["events"]
+
+
+def test_sepsis_charges_a_worsening_price_each_day():
+    with _Scratch() as s:
+        s.sql("DELETE FROM active_conditions")
+        s.sql("UPDATE save SET value='90' WHERE key='hp'")
+        day = int(s.save("day"))
+        s.sql("INSERT INTO active_conditions VALUES('sepsis',?,'test')", (day,))
+        charges = []
+        for _ in range(3):
+            d, _ = s.api("elapse", "--hours", "24", "--commit")
+            charges += [e["hp_lost"] for e in d["events"] if e.get("condition") == "sepsis"]
+        assert len(charges) == 3, f"sepsis was not charged every day: {charges}"
+        assert charges[2] > charges[0], f"'cumulative per day' did not worsen: {charges}"
 
 
 if __name__ == "__main__":

@@ -410,8 +410,10 @@ for letter in letters:
         w(f'<div><a href="#{e(anchor)}">{e(label)}</a> <span class="muted">— {e(source)}</span></div>')
     w('</div>')
 
+total_records = sum(q(f'SELECT COUNT(*) FROM "{table_name}"').fetchone()[0]
+                    for table_name in table_names)
 w('<p class="imprint" style="margin-top:36px">Compiled from the Guild registry. '
-  f'{sum(q(f"SELECT COUNT(*) FROM {t[0]}").fetchone()[0] for t in q("SELECT name FROM sqlite_master WHERE type=\'table\' AND name NOT LIKE \'sqlite_%\'"))} records.</p>')
+  f'{total_records} records.</p>')
 w('</div>')
 
 tools = ('<nav class="reader-tools" aria-label="Reader tools"><label for="registry-search">Find</label>'

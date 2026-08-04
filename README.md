@@ -242,6 +242,7 @@ so a newly invented act is immediately weighed against every culture's teaching.
 ## Verification
 
 ```bash
+python3 wa verify               # every step of .github/workflows/ci.yml, run locally
 python3 wa invariants           # property-based: ~1700 randomized calls against 14 invariants
 python3 wa playtest             # 10 full scenarios played end to end
 python3 wa gaps                 # can each domain actually be played?
@@ -252,6 +253,33 @@ python3 tests/test_world.py     # complete world and engine regression suite
 python3 wa audit                # relational and domain integrity checks
 python3 wa scan                 # supernatural language and cross-table contradictions
 ```
+
+### If the hosted workflow never runs
+
+Jobs that complete in seconds with no runner assigned (`runner_id: 0`, no steps, no logs)
+never reached a machine. Nothing in this repository causes that — a job containing only
+`echo` fails the same way. Two things to check, both outside the repository:
+
+1. **Settings → Actions → General** — Actions may be disabled or restricted.
+2. **Billing** — an unpaid balance or spending-limit block disables Actions for an
+   account, including on public repositories where the minutes themselves are free.
+
+If neither can be changed, `runs-on` reads the repository variable `RUNNER_LABEL` and
+falls back to `ubuntu-latest`. Set it to `self-hosted`, register a runner with
+`Settings → Actions → Runners → New self-hosted runner`, and the workflow runs there with
+no edit to the workflow file.
+
+> **Before doing that on a public repository:** a self-hosted runner will execute code
+> from fork pull requests on the machine you register. Only do this on a machine you are
+> willing to have run untrusted code, or restrict the workflow's triggers first.
+
+Either way, `wa verify` gives the same guarantee locally and needs no runner at all.
+
+`wa verify` reads the steps out of `.github/workflows/ci.yml` rather than repeating them,
+so the local run and the hosted one cannot drift apart. It reports each step, stops at the
+first failure unless given `--keep-going`, and exits non-zero if any step fails or is not
+reached. `--list` shows what it would run. Use it when the hosted workflow is unavailable,
+or before pushing, to get the same guarantee without waiting on a runner.
 
 The audit checks orphan references in every direction, band and table coverage for gaps
 and overlaps, logical consistency, and narrative sanity. The scanner sweeps every text

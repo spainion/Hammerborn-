@@ -62,6 +62,12 @@ first killing is their first.
 The dead character enters the world as an NPC with their epitaph. Later characters can find
 their body, their debts, or their reputation.
 
+The engine holds you to this. At zero hit points every command the character performs —
+`roll`, `skill`, `attack`, `resolve`, `shoot`, `turn`, `sleep`, `travel`, `discover`,
+`cover`, and any committed `act` or `wound` — refuses with `ok: false` rather than quietly
+resolving. Narration, `state`, `roster`, `treat`, `elapse` and every world query stay open,
+so you can write the death, let a crewmate try, and roll the successor.
+
 ## Populating a place
 
 ```bash
@@ -128,9 +134,13 @@ and in the database.
 Never reject an action merely because it is reckless or strange. If the intended result
 exceeds the character, their knowledge, or physical law, call `turn` with `--limit ability`,
 `--limit knowledge`, or `--limit physics` and set an honest `--risk` and `--consequence`.
-The attempt occurs; the impossible result does not. A natural 20 is not magic. When the
-returned consequence requires bodily trauma, resolve it through `wound` or `shoot` before
-describing injury or death.
+The attempt occurs; the impossible result does not. A natural 20 is not magic — a declared
+limit holds whatever the die shows, and the response returns both `rolled_outcome` and
+`final_outcome` so you can narrate the good roll that still fell short. `physics` returns
+`impossible`; `ability` and `knowledge` return failure or fumble, because falling short of
+your own limits reads differently from the world refusing. When the returned consequence
+requires bodily trauma, resolve it through `wound` or `shoot` before describing injury or
+death.
 
 ### Commands you will use constantly
 
@@ -310,6 +320,11 @@ wa grow ruling "Player vented a deck" "Treated as vent_a_deck; kin inherit a blo
 
 The next `wa api act --act vent_a_deck` resolves correctly with no rebuild.
 
+`wa grow` checks its references before it writes. An unknown anatomical location, severity,
+faction, culture or act is refused with the valid values listed, rather than written and
+left for `wa audit` to find later. It also refuses to overwrite existing canon — pass
+`--replace` when you mean to revise something that is already there.
+
 ---
 
 ## Growing the world mid-session
@@ -398,8 +413,13 @@ met at a bellows shift or over a wreck, not in a firefight.
 wa api travel --region ashflats --commit    # one day: weather, navigation, supplies, rig, encounter, rest
 wa api cover --take partial_iron            # cover is a position, not a per-shot choice
 wa api cover --hit 2                        # it degrades, and eventually fails
-wa api discover --place Gutterlight         # a place is either found or it is not
+wa api discover --place Gutterlight --commit    # a place is either found or it is not
 ```
+
+`discover` previews without `--commit` like everything else, matches a place however its
+name is typed — `The Throat`, `the throat` and `the_throat` are one place — and will not
+rewrite a discovery already recorded unless you pass `--update`, because when a place was
+found is a fact about the campaign's history.
 
 A journey is resolved a day at a time, not in one roll. Failing navigation without a chart
 means the lost condition: each further day has an even chance of adding another, while
@@ -420,6 +440,10 @@ Fatigue runs on hours awake: tired at 17, weary at 25, exhausted at 37 with hall
 checks regardless of sanity band, collapse past 73. Thirst kills in about three days and
 starts costing at thirteen hours. Survival penalties do not stack with each other — the
 worst applies — but they do stack with injury and tactical penalties, to a floor of −8.
+Read `worst_single_penalty`, not the sum of the `penalties` list, which shows each track
+separately. The last band of a track — Collapse, Terminal thirst — is unconsciousness
+rather than a modifier; `vitals` reports it under `incapacitated`, and it never weighs
+less than the band before it. Narrate collapse, not a hard roll.
 
 Sleeping rough, without a bedroll, at low sanity gives roughly a quarter of the recovery of
 safe sleep. An untreated wound prevents recovery entirely.
@@ -498,7 +522,8 @@ Three things to hold to:
 
 **Pain immunity is a trap, not a gift.** In the Insane band the character does not feel
 wounds. Track them silently and let the player learn from visible blood — "my leg is dark
-to the boot" — not from a hit point readout.
+to the boot" — not from a hit point readout. The bands below it, Psychotic and Lost, carry
+that band's shooting penalty too: further into madness is never steadier on the sights.
 
 **Compensated shock looks fine.** The first shock stage carries no penalty on purpose.
 Narrate pallor and a fast pulse, not weakness.
@@ -549,6 +574,11 @@ wa save                        # writes db/wandering_age.sql, the version-contro
 
 If you do not run `wa save`, the session did not happen as far as the next context is
 concerned.
+
+A save writes beside the database it saved. On the repository default that is
+`db/wandering_age.sql`; on an isolated session (`wa --db /tmp/play.db save`, or
+`WANDERING_AGE_DB=...`) it is `/tmp/play.sql`. Playing in isolation never overwrites the
+canonical dump.
 
 ---
 

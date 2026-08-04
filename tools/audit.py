@@ -67,8 +67,11 @@ check("action history has impossible rolls",
         "OR rank_after<rank_before").fetchall())
 check("active condition not defined",
       q("SELECT condition FROM active_conditions WHERE condition NOT IN (SELECT id FROM conditions)").fetchall())
-check("inventory item not in items table",
-      q("SELECT item FROM inventory WHERE item NOT IN (SELECT id FROM items)").fetchall(),
+# carrying stock you intend to sell is the point of a trading run, so a trade good in
+# inventory is as legitimate as a piece of gear; only something nothing defines is a fault
+check("inventory item defined nowhere",
+      q("""SELECT item FROM inventory WHERE item NOT IN (SELECT id FROM items)
+           AND item NOT IN (SELECT id FROM trade_goods)""").fetchall(),
       level="warn", fmt=lambda r: r['item'])
 check("hook referenced by rumor does not exist",
       q("""SELECT id,leads_to FROM rumors WHERE leads_to NOT IN (SELECT id FROM hooks)

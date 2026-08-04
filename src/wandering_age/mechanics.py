@@ -13,16 +13,16 @@ AXIS_SCALES = {
 
 
 def axis_movements(category: str, resolved_weight: int, current: dict[str, int]) -> list[dict]:
-    """Return bounded conscience-axis changes for a resolved act."""
+    """Return bounded conscience-axis changes for a resolved act.
+
+    The direction lives in the scale, and only there. An earlier sign override forced
+    every axis of a `mercy` or `honour` act upward, which agreed with the scale on
+    eleven of the twelve entries and contradicted it on the twelfth: mercy declares
+    ("cruelty", -0.4), so sparing someone was making the character crueller.
+    """
     changes = []
     for axis, scale in AXIS_SCALES.get(category, ()):
         amount = round(abs(resolved_weight) * scale)
-        if category in ("mercy", "honour"):
-            amount = abs(amount)
-        elif axis == "cruelty":
-            amount = abs(amount)
-        else:
-            amount = -abs(amount)
         before = current[axis]
         after = max(0, min(100, before + amount))
         changes.append({"axis": axis, "before": before, "after": after, "delta": amount})

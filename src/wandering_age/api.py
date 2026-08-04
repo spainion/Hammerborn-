@@ -96,9 +96,15 @@ def advance_world_days(con, days: int) -> dict:
     expired = []
     for hook in rows(con, "SELECT * FROM hooks WHERE resolved=0 AND clock_days IS NOT NULL"):
         elapsed = hook["elapsed"] + days
-        con.execute("UPDATE hooks SET elapsed=? WHERE id=?", (elapsed, hook["id"]))
-        if hook["clock_days"] - elapsed <= 0:
+        if elapsed >= hook["clock_days"]:
+            # A clock comes due once. Marking it resolved is what stops the same blood-feud
+            # being narrated on every later elapse, and clamping elapsed to the clock keeps
+            # the hook inside its own span instead of drifting past it forever.
+            con.execute("UPDATE hooks SET elapsed=?, resolved=1 WHERE id=?",
+                        (hook["clock_days"], hook["id"]))
             expired.append(hook["id"])
+        else:
+            con.execute("UPDATE hooks SET elapsed=? WHERE id=?", (elapsed, hook["id"]))
     society_events = _advance_society(con, start_day, day) if days else []
     return {"day": day, "expired_clocks": expired, "society_events": society_events}
 
@@ -204,12 +210,16 @@ def cmd_roll(con, a):
     if not attr:
         fail(f"no attribute matching '{a.attr}'",
              "valid: " + ", ".join(r["attr"] for r in con.execute("SELECT attr FROM attributes")))
-    mod = modifier(attr["score"])
+    # wounds, sanity and survival apply themselves to `resolve` and `shoot`; a bare
+    # attribute check is the same body under the same conditions and must agree.
+    # skill_id is None because the sanity band's penalty is specifically to ranged work.
+    auto = _automatic_mods(con, None)
+    mod = modifier(attr["score"]) + sum(p["value"] for p in auto)
     die = random.randint(1, 20)
     total = die + mod
     res = {
         "ok": True, "attribute": attr["attr"], "score": attr["score"], "modifier": mod,
-        "die": die, "total": total,
+        "automatic_penalties": auto, "die": die, "total": total,
     }
     if a.dc is not None:
         res["dc"] = a.dc
@@ -230,18 +240,18 @@ def cmd_skill(con, a):
              "valid: " + ", ".join(r["id"] for r in con.execute("SELECT id FROM skills")))
     attr = one(con, "SELECT * FROM attributes WHERE attr=?", (sk["attr"],))
     mod = modifier(attr["score"]) + sk["rank"]
-    penalties = []
-    for c in con.execute(
-        "SELECT c.name,c.effect FROM active_conditions ac JOIN conditions c ON c.id=ac.condition"
-    ):
-        if "-2 to all" in c["effect"] or "-2 everything" in c["effect"]:
-            penalties.append({"source": c["name"], "value": -2})
+    # this used to catch only "-2 to all" conditions, so the same character scored several
+    # points better here than through `resolve`. One implementation, one answer.
+    penalties = _automatic_mods(con, sk["id"])
     pen = sum(p["value"] for p in penalties)
     die = random.randint(1, 20)
     total = die + mod + pen
     res = {
         "ok": True, "skill": sk["id"], "attribute": sk["attr"], "rank": sk["rank"],
-        "modifier": mod, "penalties": penalties, "die": die, "total": total,
+        "modifier": mod, "penalties": penalties,
+        # same list under the name every other rolling command uses, so a caller does not
+        # have to know which key this particular command chose
+        "automatic_penalties": penalties, "die": die, "total": total,
         "example_dcs": sk["example_dcs"],
     }
     if a.dc is not None:
@@ -267,16 +277,18 @@ def cmd_attack(con, a):
              "valid: " + ", ".join(r["id"] for r in con.execute("SELECT id FROM skills")))
     attr = one(con, "SELECT * FROM attributes WHERE attr=?", (sk["attr"],))
     mod = modifier(attr["score"]) + sk["rank"]
-    san = int(save_get(con, "sanity", 50))
-    sb = band(con, "sanity", san)["name"]
-    sanity_penalty = -4 if (sb == "Insane" and a.skill == "gunplay") else 0
+    # a called shot is made by the same wounded, thirsty, unravelling body as every other
+    # roll; this used to see only the sanity band, and miss bleeding and survival entirely
+    sb = band(con, "sanity", int(save_get(con, "sanity", 50)))["name"]
+    auto = _automatic_mods(con, a.skill)
+    sanity_penalty = sum(p["value"] for p in auto)
     die = random.randint(1, 20)
     total = die + mod + sanity_penalty
     hit = die == 20 or (die != 1 and total >= z["dc"])
     res = {
         "ok": True, "zone": z["zone"], "region": z["region"], "dc": z["dc"],
         "die": die, "modifier": mod, "sanity_penalty": sanity_penalty,
-        "sanity_band": sb, "total": total,
+        "automatic_penalties": auto, "sanity_band": sb, "total": total,
         "outcome": "critical" if die == 20 else "fumble" if die == 1 else ("hit" if hit else "miss"),
     }
     if hit:
@@ -357,69 +369,223 @@ def cmd_act(con, a):
     out(res)
 
 
+def _severity_ladder(con):
+    """The order the wounds table itself puts its severities in.
+
+    Ranking each severity by the worst bleed any wound of that class carries yields the
+    ladder the data already believes in - moderate, crippling, severe, critical,
+    catastrophic, fatal - so nothing here is a number of mine.
+    """
+    return [r["severity"] for r in con.execute(
+        "SELECT severity FROM wounds GROUP BY severity ORDER BY MAX(blood_rate),severity")]
+
+
+def _wound_hp_cost(con, wound):
+    """What a wound costs in hit points, read out of the tables rather than invented.
+
+    The immediate cost is the greater of the wound's own blood_rate - the blood it takes
+    in its first round - and its rank on the severity ladder above, so a broken rib that
+    does not bleed still costs something and a femoral costs what it pours. blood_rate
+    then keeps taking more through `elapse`. A severity the healing table calls death
+    both untended and treated takes the whole body, because that is what the table says
+    such a wound does.
+    """
+    ladder = _severity_ladder(con)
+    rank = ladder.index(wound["severity"]) + 1 if wound["severity"] in ladder else 1
+    damage = max(int(wound["blood_rate"] or 0), rank)
+    heal = one(con, "SELECT untended_days,treated_days FROM healing WHERE severity=?",
+               (wound["severity"],))
+    unsurvivable = bool(heal) and all("death" in (heal[k] or "").lower()
+                                      for k in ("untended_days", "treated_days"))
+    hp = int(save_get(con, "hp", 0) or 0)
+    if unsurvivable:
+        damage = max(damage, hp)
+    return {"damage": damage, "severity": wound["severity"], "severity_rank": rank,
+            "severity_ranks": len(ladder), "blood_rate": wound["blood_rate"],
+            "unsurvivable": unsurvivable,
+            "basis": ("severity rank on the wounds table's own ladder, or the wound's "
+                      "blood_rate, whichever is greater; a severity the healing table "
+                      "calls death untended and treated takes the whole body")}
+
+
 def cmd_wound(con, a):
     an = one(con, "SELECT * FROM anatomy WHERE location LIKE ?", (f"%{a.location}%",))
     if not an:
         fail(f"unknown location '{a.location}'",
              "valid: " + ", ".join(r["location"] for r in con.execute("SELECT location FROM anatomy")))
-    cands = rows(con,
-                 "SELECT * FROM wounds WHERE location=? AND (mechanism LIKE ? OR mechanism='any')",
-                 (an["location"], f"%{a.mechanism}%"))
+    # A mechanism is validated exactly as a location is: an unrecognised one is refused
+    # with the valid values rather than quietly falling through to whatever else matches.
+    known = [r["mechanism"] for r in con.execute(
+        "SELECT DISTINCT mechanism FROM wounds WHERE mechanism<>'any' ORDER BY mechanism")]
+    asked = (a.mechanism or "any").strip().lower()
+    # 'any' is what the caller passes when the fiction names no mechanism, and it is the
+    # table's own fallback marker; anything else must name a mechanism the table knows.
+    mechanism = "any"
+    if asked != "any":
+        hits = ([m for m in known if m.lower() == asked]
+                or [m for m in known if asked in m.lower()])
+        if len(hits) != 1:
+            fail(f"unknown mechanism '{a.mechanism}'" if not hits
+                 else f"ambiguous mechanism '{a.mechanism}'",
+                 "valid: " + ", ".join(hits or known))
+        mechanism = hits[0]
+    cands = rows(con, "SELECT * FROM wounds WHERE location=? AND mechanism=?",
+                 (an["location"], mechanism))
+    generic = mechanism == "any"
+    if not cands and not generic:
+        # mechanism='any' is the table's fallback for a location with no entry for this
+        # mechanism, not a second roll that can turn a blunt blow into a fatal one.
+        cands = rows(con, "SELECT * FROM wounds WHERE location=? AND mechanism='any'",
+                     (an["location"],))
+        generic = True
     if not cands:
         valid = [r["mechanism"] for r in con.execute(
             "SELECT DISTINCT mechanism FROM wounds WHERE location=? ORDER BY mechanism", (an["location"],)
         )]
         fail(f"no {a.mechanism!r} wound for {an['location']}", "valid mechanisms: " + ", ".join(valid))
     w = random.choice(cands)
-    res = {"ok": True, "anatomy": an, "wound": w, "committed": bool(a.commit)}
+    cost = _wound_hp_cost(con, w)
+    hp = int(save_get(con, "hp", 0) or 0)
+    res = {"ok": True, "anatomy": an, "mechanism": mechanism,
+           "wound_row": "any" if generic else mechanism,
+           "wound": w, "damage": cost,
+           "hp": {"before": hp, "damage": cost["damage"], "after": max(0, hp - cost["damage"])},
+           "committed": bool(a.commit)}
     if a.commit:
         con.execute("INSERT INTO active_wounds(wound,location,day_taken) VALUES(?,?,?)",
                     (w["id"], an["location"], int(save_get(con, "day", 1))))
         bl = int(save_get(con, "blood_loss", 0) or 0) + w["blood_rate"]
         save_set(con, "blood_loss", bl)
+        save_set(con, "hp", max(0, hp - cost["damage"]))
+        con.execute("INSERT INTO log(day,entry) VALUES(?,?)",
+                    (int(save_get(con, "day", 1)),
+                     f"{w['id']} at {an['location']} ({mechanism}) cost {cost['damage']} hp"))
         con.commit()
         res["blood_loss"] = bl
         res["shock"] = one(con, "SELECT * FROM shock_states WHERE ? BETWEEN lo AND hi", (bl,))
+        res["dead"] = max(0, hp - cost["damage"]) <= 0
     out(res)
 
 
+def _stated_dc(text):
+    """Every treatment and every cure states its own DC; there is no fallback for one."""
+    match = re.search(r"\bDC\s*(\d+)\b", text or "", re.IGNORECASE)
+    return int(match.group(1)) if match else None
+
+
+def _shock_penalty(con):
+    """The penalty the character's current blood loss already imposes, from shock_states."""
+    state = one(con, "SELECT name,effect FROM shock_states WHERE ? BETWEEN lo AND hi",
+                (int(save_get(con, "blood_loss", 0) or 0),))
+    match = re.search(r"-(\d+)", (state or {}).get("effect", "") or "")
+    return (state or {}).get("name"), (-int(match.group(1)) if match else 0)
+
+
 def cmd_treat(con, a):
-    """Attempt real first aid on an active wound; successful treatment stops bleeding."""
+    """Attempt real first aid on an active wound or condition, at the DC the table states.
+
+    Two things this refuses to do: invent a difficulty for something the tables say cannot
+    be treated, and let a failed attempt be free. A failure costs the patient another
+    round of what you were trying to stop, which raises blood loss and shock, so the next
+    attempt is harder than the last.
+    """
+    wanted = getattr(a, "condition", None)
     select = ("SELECT aw.id active_id,aw.wound,aw.location,aw.day_taken,aw.treated,aw.note,"
               "w.severity,w.blood_rate,w.treatment,w.untreated FROM active_wounds aw "
               "JOIN wounds w ON w.id=aw.wound ")
-    if a.id is not None:
+    treatable = "AND TRIM(LOWER(COALESCE(w.treatment,''))) NOT IN ('none','') "
+    active = cond = None
+    if wanted:
+        cond = one(con, "SELECT c.*,ac.day_applied FROM active_conditions ac "
+                        "JOIN conditions c ON c.id=ac.condition WHERE ac.condition LIKE ?",
+                   (f"%{wanted}%",))
+        if not cond:
+            live = [r["condition"] for r in con.execute("SELECT condition FROM active_conditions")]
+            fail(f"'{wanted}' is not an active condition",
+                 "active: " + (", ".join(live) if live else "none"))
+    elif a.id is not None:
         active = one(con, select + "WHERE aw.id=? AND aw.treated=0", (a.id,))
+        if not active:
+            fail(f"no untreated wound with id {a.id}", "use 'wa api state' to list active wounds")
     else:
-        active = one(con, select + "WHERE aw.treated=0 ORDER BY w.blood_rate DESC,aw.id LIMIT 1")
-    if not active:
-        fail("no matching untreated wound", "use 'wa api state' to list active wounds")
-    match = re.search(r"\bDC\s*(\d+)\b", active["treatment"] or "", re.IGNORECASE)
-    dc = int(match.group(1)) if match else 11
+        active = one(con, select + "WHERE aw.treated=0 " + treatable +
+                     "ORDER BY w.blood_rate DESC,aw.id LIMIT 1")
+        if not active:
+            # first aid falls to the conditions when no wound can be helped, which is how
+            # bleeding, infection and sepsis are cleared at all
+            cond = one(con, "SELECT c.*,ac.day_applied FROM active_conditions ac "
+                            "JOIN conditions c ON c.id=ac.condition "
+                            "WHERE c.cure LIKE '%DC%' ORDER BY ac.day_applied,c.id LIMIT 1")
+    if not active and not cond:
+        beyond = rows(con, select + "WHERE aw.treated=0")
+        fail("no matching untreated wound or condition",
+             ("beyond treatment: " + ", ".join(f"{r['wound']} ({r['treatment']})" for r in beyond))
+             if beyond else "use 'wa api state' to list active wounds and conditions")
+
+    subject = active or cond
+    source = (active["treatment"] if active else cond["cure"]) or ""
+    dc = _stated_dc(source)
+    if dc is None:
+        # heart_pen's treatment is "None"; a DC here would be a number the table refuses
+        # to give, and a good roll would then undo a wound the table calls fatal.
+        fail(f"{subject['wound'] if active else cond['id']} states no treatment check",
+             (f"the table gives: {source or 'nothing'}" +
+              (f"; untreated: {active['untreated']}" if active else "")))
+
     sk = one(con, "SELECT s.attr,COALESCE(k.rank,0) rank FROM skills s "
                   "LEFT JOIN skill_ranks k ON k.skill=s.id WHERE s.id='medicine'")
     attr = one(con, "SELECT score FROM attributes WHERE attr=?", (sk["attr"],))
-    mod = modifier(attr["score"]) + sk["rank"]
+    shock_name, shock_mod = _shock_penalty(con)
+    mod = modifier(attr["score"]) + sk["rank"] + shock_mod
     die = random.randint(1, 20)
     total = die + mod
     success = die == 20 or (die != 1 and total >= dc)
-    result = {"ok": True, "active_wound_id": active["active_id"], "wound": active["wound"],
-              "location": active["location"], "treatment": active["treatment"],
-              "die": die, "modifier": mod, "total": total, "dc": dc,
+    day = int(save_get(con, "day", 1))
+    result = {"ok": True, "die": die, "modifier": mod, "total": total, "dc": dc,
+              "shock": {"state": shock_name, "modifier": shock_mod},
               "outcome": "critical" if die == 20 else "fumble" if die == 1 else
                          "success" if success else "failure",
               "committed": bool(a.commit and success)}
+    if active:
+        result.update({"active_wound_id": active["active_id"], "wound": active["wound"],
+                       "location": active["location"], "treatment": active["treatment"]})
+    else:
+        result.update({"condition": cond["id"], "cure": cond["cure"], "effect": cond["effect"]})
+
     if a.commit and success:
-        con.execute("UPDATE active_wounds SET treated=1,note=? WHERE id=?",
-                    (a.note or "stabilised with medicine", active["active_id"]))
-        con.execute("INSERT INTO log(day,entry) VALUES(?,?)",
-                    (int(save_get(con, "day", 1)), f"treated {active['wound']} at {active['location']}"))
+        if active:
+            con.execute("UPDATE active_wounds SET treated=1,note=? WHERE id=?",
+                        (a.note or "stabilised with medicine", active["active_id"]))
+            con.execute("INSERT INTO log(day,entry) VALUES(?,?)",
+                        (day, f"treated {active['wound']} at {active['location']}"))
+        else:
+            con.execute("DELETE FROM active_conditions WHERE condition=?", (cond["id"],))
+            con.execute("INSERT INTO log(day,entry) VALUES(?,?)",
+                        (day, f"treated {cond['id']} ({cond['cure']})"))
+        con.commit()
+    elif a.commit:
+        # a failed attempt is not free: the wound bleeds another round under your hands,
+        # or the condition takes the toll its own effect text states
+        cost = {"blood_loss": 0, "hp": 0}
+        if active:
+            bl = int(save_get(con, "blood_loss", 0) or 0) + int(active["blood_rate"] or 0)
+            save_set(con, "blood_loss", bl)
+            cost["blood_loss"] = int(active["blood_rate"] or 0)
+            result["blood_loss"] = bl
+        else:
+            rate = _condition_hp_rate(cond)
+            if rate:
+                hp = int(save_get(con, "hp", 0) or 0)
+                save_set(con, "hp", max(0, hp - rate["amount"]))
+                cost["hp"] = rate["amount"]
+                result["hp"] = {"before": hp, "after": max(0, hp - rate["amount"])}
+        result["cost_of_failure"] = cost
         con.commit()
     out(result)
 
 
 def cmd_clock(con, a):
-    seq, total = [], 0.0
+    seq, total, unpriced = [], 0.0, []
     for name in a.actions:
         r = one(con, "SELECT * FROM action_costs WHERE action LIKE ?", (f"%{name}%",))
         if r:
@@ -427,11 +593,31 @@ def cmd_clock(con, a):
             total += r["seconds"]
         else:
             seq.append({"action": name, "seconds": None, "note": "unknown; GM must price it"})
-    out({"ok": True, "sequence": seq, "total_seconds": round(total, 1),
-         "opponent_closes_metres": round(total * 1.4, 1),
-         "opponent_snap_shots": int(total // 1.0),
-         "opponent_aimed_shots": int(total // 2.5)})
+            unpriced.append(name)
+    payload = {"ok": True, "sequence": seq, "total_seconds": round(total, 1),
+               "opponent_closes_metres": round(total * 1.4, 1),
+               "opponent_snap_shots": int(total // 1.0),
+               "opponent_aimed_shots": int(total // 2.5)}
+    if unpriced:
+        # the totals below are a floor, not an answer; say so rather than let them read as one
+        payload["unpriced_actions"] = unpriced
+        payload["totals_are_incomplete"] = (
+            f"{len(unpriced)} action(s) have no cost in action_costs, so every total here is a "
+            "lower bound. Price them with `wa api forge define --table action_costs` before "
+            "narrating how far the opponent got.")
+    out(payload)
 
+
+# A weapon's damage type, in the vocabulary the wounds table uses for `mechanism`.
+WEAPON_MECHANISM = {
+    "ballistic": "gunshot",
+    "blunt": "blunt",
+    "cutting": "blade",
+    "cleaving": "blade",
+    "impaling": "blade",
+    "hooking": "blade",
+    "energy": "fire/aether",
+}
 
 RISK_SEVERITY = {"routine": 0, "dangerous": 1, "severe": 2, "lethal": 3}
 
@@ -464,21 +650,32 @@ def _attempt_consequence(*, outcome: str, margin: int, risk: str, consequence: s
 def _constrain_attempt(*, limit: str, risk: str, consequence: str, rank: int,
                        total: int, dc: int, die: int,
                        rolled_outcome: str) -> tuple[str, dict]:
-    """Apply hard ceilings without forbidding the character from trying."""
+    """Apply hard ceilings without forbidding the character from trying.
+
+    A limit is the game master's standing judgement that the declared *result* is not
+    available to this character, so the die must not overturn it. Gating `knowledge` on
+    rank and `ability` on a missed roll made both nearly inert — a trained character or a
+    lucky one produced the impossible result anyway, which is the "a natural 20 is not
+    magic" rule failing exactly where it is needed. All three limits now hold regardless
+    of the roll; they differ in how the failure reads, not in whether it applies.
+    """
     reason = None
     outcome = rolled_outcome
     if limit == "physics":
         outcome = "impossible"
         reason = "The declared result violates the world's physical laws; luck cannot make it happen."
-    elif limit == "knowledge" and rank <= 0:
+    elif limit == "knowledge":
         outcome = "fumble" if die == 1 else "failure"
-        reason = "The character lacks the trained knowledge needed to produce the declared result."
-    elif limit == "ability" and total < dc:
+        reason = ("The character lacks the trained knowledge needed to produce the declared result."
+                  if rank <= 0 else
+                  "The declared result needs knowledge this character was never taught; "
+                  "their rank in the skill does not supply it.")
+    elif limit == "ability":
         outcome = "fumble" if die == 1 or dc - total >= 10 else "failure"
         reason = "The attempt exceeds this character's present ability under these conditions."
     assessment = {
         "limit": limit, "declared_action_allowed": True,
-        "declared_result_possible": limit != "physics", "reason": reason,
+        "declared_result_possible": limit in (None, "", "none"), "reason": reason,
         "rolled_outcome": rolled_outcome, "final_outcome": outcome,
         "consequence": _attempt_consequence(
             outcome=outcome, margin=total - dc, risk=risk, consequence=consequence),
@@ -513,6 +710,17 @@ def cmd_turn(con, a):
     """Resolve, narrate and optionally persist one player action end to end."""
     if a.advance_days < 0:
         fail("time only runs forwards", "--advance-days must be zero or greater")
+    if not a.skill:
+        # `--skill` is what makes a turn resolve. Without it nothing is rolled, so a --dc
+        # or --attribute here means the GM asked for a test that would never have happened.
+        if a.dc is not None:
+            fail("a --dc was given but no --skill, so nothing would be rolled",
+                 "name the skill being tested: --skill <id>, or use `wa api roll --attr <attr> "
+                 "--dc <n>` for a bare attribute check")
+        if a.attribute:
+            fail("--attribute only chooses which attribute a newly learned skill hangs off",
+                 "for a bare attribute check use `wa api roll --attr " + str(a.attribute) +
+                 "`; to learn a skill use --skill <name> --learn --commit")
     result = {"ok": True, "action": a.action, "committed": bool(a.commit),
               "resolution": None, "world": {}}
     progression = None
@@ -523,6 +731,12 @@ def cmd_turn(con, a):
                  "LEFT JOIN skill_ranks k ON k.skill=s.id WHERE s.id LIKE ?",
                  (f"%{a.skill}%",))
         if not sk:
+            # an attribute is not a skill; proposing to invent one would bind a duplicate
+            # concept to the wrong attribute and pollute the skills table permanently
+            if one(con, "SELECT attr FROM attributes WHERE attr=?", (a.skill,)):
+                fail(f"'{a.skill}' is an attribute, not a skill",
+                     f"for a bare attribute check use `wa api roll --attr {a.skill} --dc <n>`; "
+                     "for a trained capability name the skill, e.g. --skill navigation")
             similar = rows(con, "SELECT id,attr,description FROM skills WHERE id LIKE ? LIMIT 5",
                            (f"%{a.skill}%",))
             attr = _governing_attribute(con, a.attribute, f"{a.skill} {a.action}")
@@ -681,17 +895,75 @@ def _level(con, table, value, where="1=1", params=()):
                (int(value),) + tuple(params))
 
 
+def _worst_penalty_on_track(con, table, where="1=1", params=()):
+    """The heaviest numeric penalty any band on this track states."""
+    worst = 0
+    for row in con.execute(f"SELECT effect FROM {table} WHERE {where}", tuple(params)):
+        match = re.search(r"-(\d+)", row["effect"] or "")
+        if match:
+            worst = min(worst, -int(match.group(1)))
+    return worst
+
+
+HP_RATE = re.compile(r"(\d+)\s*HP\s*per\s*(\d+)\s*hours?", re.I)
+
+
+def _need_hp_rate(con, need, level):
+    """The hourly hit-point cost a need's current band imposes, if any.
+
+    Thirst's Failing band says "1 HP per 6 hours"; Terminal says "Unconscious, then dead"
+    and names no rate at all, so read literally the deadliest band cost nothing and a
+    character parked at Terminal forever at whatever hit points they had. A terminal band
+    inherits the harshest rate its own track states, so death actually arrives.
+    """
+    if not level:
+        return None
+    found = HP_RATE.search(level.get("effect") or "")
+    if found:
+        return int(found.group(1)), int(found.group(2))
+    if not re.search(r"unconscious|dead", level.get("effect") or "", re.I):
+        return None
+    harshest = None
+    for row in con.execute("SELECT effect FROM need_levels WHERE need=?", (need,)):
+        other = HP_RATE.search(row["effect"] or "")
+        if other:
+            per, window = int(other.group(1)), int(other.group(2))
+            if harshest is None or per / window > harshest[0] / harshest[1]:
+                harshest = (per, window)
+    return harshest
+
+
 def _survival_penalties(con):
-    levels = (
-        _level(con, "fatigue_levels", float(save_get(con, "hours_awake", 0) or 0)),
-        _level(con, "need_levels", float(save_get(con, "thirst_hours", 0) or 0), "need='thirst'"),
-        _level(con, "need_levels", float(save_get(con, "hunger_hours", 0) or 0), "need='hunger'"),
+    """Fatigue, thirst and hunger. The worst applies; they do not stack with each other.
+
+    The final band of each track describes collapse rather than a modifier — "Unconscious
+    where you stand", "Unconscious, then dead" — and states no number. Read literally that
+    made the two deadliest states weigh nothing, so a dying character rolled better than a
+    merely exhausted one. A terminal band inherits the heaviest penalty its own track
+    defines, which keeps the curve monotonic without inventing a value.
+    """
+    tracks = (
+        (_level(con, "fatigue_levels", float(save_get(con, "hours_awake", 0) or 0)),
+         "fatigue_levels", "1=1", ()),
+        (_level(con, "need_levels", float(save_get(con, "thirst_hours", 0) or 0), "need='thirst'"),
+         "need_levels", "need='thirst'", ()),
+        (_level(con, "need_levels", float(save_get(con, "hunger_hours", 0) or 0), "need='hunger'"),
+         "need_levels", "need='hunger'", ()),
     )
     penalties = []
-    for level in levels:
-        match = re.search(r"-(\d+)", (level or {}).get("effect", ""))
+    for level, table, where, params in tracks:
+        if not level:
+            continue
+        match = re.search(r"-(\d+)", level.get("effect", ""))
         if match:
             penalties.append({"source": level["name"], "value": -int(match.group(1))})
+            continue
+        # no number stated: incapacitation, or a band that genuinely costs nothing
+        if re.search(r"unconscious|dead|collapse", (level.get("effect") or ""), re.I):
+            penalties.append({"source": level["name"],
+                              "value": _worst_penalty_on_track(con, table, where, params),
+                              "incapacitating": True,
+                              "effect": level["effect"]})
     return penalties, min((penalty["value"] for penalty in penalties), default=0)
 
 
@@ -704,13 +976,72 @@ def cmd_vitals(con, a):
     thi = _level(con, "need_levels", thirst, "need='thirst'")
     hun = _level(con, "need_levels", hunger, "need='hunger'")
     pen, worst = _survival_penalties(con)
-    out({"ok": True,
-         "fatigue": {"hours_awake": awake, **({k: fat[k] for k in ("name", "effect", "recovery")} if fat else {})},
-         "thirst": {"hours": thirst, **({k: thi[k] for k in ("name", "effect")} if thi else {})},
-         "hunger": {"hours": hunger, **({k: hun[k] for k in ("name", "effect")} if hun else {})},
-         "penalties": pen,
-         "worst_single_penalty": worst,
-         "note": "survival penalties do not stack; the worst applies"})
+    incapacitating = [p for p in pen if p.get("incapacitating")]
+    payload = {"ok": True,
+               "fatigue": {"hours_awake": awake, **({k: fat[k] for k in ("name", "effect", "recovery")} if fat else {})},
+               "thirst": {"hours": thirst, **({k: thi[k] for k in ("name", "effect")} if thi else {})},
+               "hunger": {"hours": hunger, **({k: hun[k] for k in ("name", "effect")} if hun else {})},
+               "penalties": pen,
+               "worst_single_penalty": worst,
+               "applied_to_rolls": worst,
+               "note": "survival penalties do not stack with each other; only the worst applies. "
+                       "It does stack with injury and tactical penalties."}
+    if incapacitating:
+        payload["incapacitated"] = incapacitating
+        payload["incapacitated_note"] = (
+            "This is past a modifier. Narrate unconsciousness, not a hard roll: "
+            + "; ".join(f"{p['source']} - {p['effect']}" for p in incapacitating))
+    out(payload)
+
+
+NEEDS = {
+    "water": {"key": "thirst_hours", "supply": "water_skin", "per_use": 0.5, "verb": "drank"},
+    "food": {"key": "hunger_hours", "supply": "rations_day", "per_use": 1.0, "verb": "ate"},
+}
+
+
+def cmd_consume(con, a):
+    """Drink or eat. Thirst and hunger only ever rose; nothing could bring them down.
+
+    Without this a character could reach Terminal thirst and there was no engine call for
+    a drink of water — the game master had to edit the database or invent the relief.
+    """
+    wanted = [name for name in ("water", "food") if getattr(a, name, False)]
+    if not wanted:
+        fail("nothing to consume", "--water, --food, or both")
+    day = int(save_get(con, "day", 1))
+    results = []
+    for name in wanted:
+        need = NEEDS[name]
+        before = float(save_get(con, need["key"], 0) or 0)
+        row = one(con, "SELECT item,qty FROM inventory WHERE item LIKE ?", (f"%{need['supply']}%",))
+        try:
+            carried = float(row["qty"]) if row else 0.0
+        except (TypeError, ValueError):
+            carried = 0.0
+        entry = {"need": name, "hours_before": before, "hours_after": 0.0,
+                 "supply": need["supply"], "carried_before": carried}
+        if carried >= need["per_use"]:
+            entry["carried_after"] = carried - need["per_use"]
+            entry["from"] = f"own {need['supply']}"
+        else:
+            # the engine will not invent water in the flats; the GM has to say where it came from
+            entry["carried_after"] = carried
+            entry["from"] = a.source or "unstated"
+            entry["note"] = (f"No {need['supply']} carried. Say where the {name} came from, or "
+                             f"pass --source '<where>' so the scene records it.")
+        if a.commit:
+            save_set(con, need["key"], 0.0)
+            if carried >= need["per_use"]:
+                con.execute("UPDATE inventory SET qty=? WHERE item=?",
+                            (entry["carried_after"], row["item"]))
+            con.execute("INSERT INTO log(day,entry) VALUES(?,?)",
+                        (day, f"{need['verb']}: {name} from {entry['from']}"))
+        results.append(entry)
+    if a.commit:
+        con.commit()
+    out({"ok": True, "consumed": results, "committed": bool(a.commit),
+         "next": "call vitals to see what this relieved"})
 
 
 def cmd_sleep(con, a):
@@ -820,6 +1151,27 @@ def _advance_society(con, start_day: int, end_day: int) -> list[dict]:
     return pulses
 
 
+SCENE_HOURS = 4  # the cadence the untreated-bleeding tick below already prices a scene at
+
+
+def _condition_hp_rate(condition):
+    """Read a condition's hit-point cost per unit of time out of its own effect text.
+
+    Conditions state their own price - "Lose 1 HP per scene", "-1 HP per day", "-2
+    cumulative per day" - so the number is taken from the table rather than written here,
+    the way _survival_penalties reads penalties out of level effects. Dice expressions and
+    per-round rates belong to combat tempo, not to elapsed time, and are left alone.
+    """
+    text = (condition or {}).get("effect", "") or ""
+    match = re.search(r"(?<![d\d])(\d+)\s*(?:HP|(cumulative))\s*per\s*(scene|hour|day)", text, re.I)
+    if not match:
+        return None
+    unit = match.group(3).lower()
+    return {"amount": int(match.group(1)), "unit": unit,
+            "hours": {"scene": SCENE_HOURS, "hour": 1, "day": 24}[unit],
+            "cumulative": bool(match.group(2)), "effect": text}
+
+
 def cmd_elapse(con, a):
     """Pass time. Clocks tick, needs rise, wounds worsen. The engine's honest bookkeeping."""
     if not math.isfinite(a.hours) or a.hours <= 0:
@@ -834,8 +1186,16 @@ def cmd_elapse(con, a):
              "next": "wa api state to confirm, or record the death and forge a new character"})
     for key, per in (("hours_awake", 1), ("thirst_hours", 1), ("hunger_hours", 1)):
         save_set(con, key, float(save_get(con, key, 0) or 0) + hours * per)
-    whole_days = int(hours // 24)
-    remainder_after = hours % 24
+    # Hours left over from earlier calls have to carry, or a session paced in six-hour
+    # blocks never reaches a new day: clocks never tick, queued consequences never come
+    # due, conditions never progress. The documented example is `--hours 6`, so this was
+    # the ordinary way to use the command.
+    carried = float(save_get(con, "day_hours", 0) or 0)
+    total_hours = carried + hours
+    whole_days = int(total_hours // 24)
+    remainder_after = total_hours % 24
+    if a.commit:
+        save_set(con, "day_hours", remainder_after)
     current_day = int(save_get(con, "day", 1))
     if a.commit:
         advanced = advance_world_days(con, whole_days)
@@ -846,6 +1206,23 @@ def cmd_elapse(con, a):
                     "society_events": []}
         day = advanced["day"]
         society_events = []
+    # what the active conditions cost the body over these hours, charged before they
+    # progress into something else, at the rate each condition's own effect text states
+    for r in rows(con, "SELECT condition,day_applied FROM active_conditions ORDER BY condition"):
+        cond = one(con, "SELECT * FROM conditions WHERE id=?", (r["condition"],))
+        rate = _condition_hp_rate(cond)
+        ticks = int(hours // rate["hours"]) if rate else 0
+        if not ticks:
+            continue
+        endured = max(0, int((current_day - int(r["day_applied"] or current_day)) * 24 // rate["hours"]))
+        # "-2 cumulative per day" means the second day costs twice what the first did
+        loss = (rate["amount"] * sum(range(endured + 1, endured + ticks + 1)) if rate["cumulative"]
+                else rate["amount"] * ticks)
+        events.append({"condition": r["condition"], "hp_lost": loss, "rate": rate["effect"],
+                       "per": f"{rate['amount']} per {rate['unit']}", "ticks": ticks,
+                       "cumulative": rate["cumulative"]})
+        if a.commit:
+            save_set(con, "hp", max(0, int(save_get(con, "hp", 0)) - loss))
     # condition progression
     for r in con.execute("SELECT ac.condition, ac.day_applied FROM active_conditions ac"):
         elapsed = day - (r["day_applied"] or day)
@@ -879,6 +1256,25 @@ def cmd_elapse(con, a):
         events.append({"condition": "untreated bleeding", "hp_lost": loss})
         if a.commit:
             save_set(con, "hp", max(0, int(save_get(con, "hp", 0)) - loss))
+
+    # Needs that state an hourly cost of their own. Thirst's Failing band reads
+    # "1 HP per 6 hours" and nothing ever charged it, so a character could pass the stated
+    # outer limit of human survival at full health. Read the rate out of the band text
+    # rather than fixing a number here, so the table stays the authority.
+    for need in ("thirst", "hunger"):
+        level = _level(con, "need_levels", float(save_get(con, f"{need}_hours", 0) or 0),
+                       "need=?", (need,))
+        rate = _need_hp_rate(con, need, level)
+        if not rate:
+            continue
+        per, window = rate
+        cost = int(per * (hours // window))
+        if cost <= 0:
+            continue
+        events.append({"condition": f"{need}: {level['name']}", "hp_lost": cost,
+                       "rate": f"{per} HP per {window} hours"})
+        if a.commit:
+            save_set(con, "hp", max(0, int(save_get(con, "hp", 0)) - cost))
     if a.commit:
         con.commit()
     v, _ = None, None
@@ -898,18 +1294,42 @@ def cmd_society(con, a):
     like = f"%{place}%"
     clause = " WHERE place LIKE ?" if place else ""
     params = (like,) if place else ()
-    out({"ok": True, "place": a.place,
-         "properties": rows(con, "SELECT * FROM properties" + clause + " ORDER BY place,name", params),
-         "households": rows(con, "SELECT * FROM households" + clause + " ORDER BY place,surname", params),
-         "businesses": rows(con, "SELECT * FROM businesses" + clause + " ORDER BY place,name", params),
-         "politics": rows(con, "SELECT * FROM political_bodies" + clause + " ORDER BY place,name", params),
-         "groups": rows(con, "SELECT * FROM social_groups" + clause + " ORDER BY place,name", params),
-         "people": rows(con, "SELECT nd.*,n.name,n.loc,n.disposition FROM npc_development nd "
-                              "JOIN npcs n ON n.id=nd.npc " +
-                              ("WHERE n.loc LIKE ? " if place else "") + "ORDER BY n.loc,n.name", params),
-         "recent_world_motion": rows(con, "SELECT * FROM world_pulses" + clause +
-                                     " ORDER BY day DESC,id DESC LIMIT 40", params),
-         "note": "These actors have property, pressure, agendas and development independent of the player."})
+    # Properties, households, businesses, politics, groups and developing NPCs are world
+    # content: they do not grow with play, so they are returned whole. World pulses do grow,
+    # without bound, and this is a per-scene call — so only that one is capped, at the 40 it
+    # has always used, and what it left out is reported rather than dropped silently.
+    limit = 40 if a.limit is None else a.limit
+    if limit < 1:
+        fail("a society query needs a positive --limit", "--limit 40, or --limit 500 for the lot")
+
+    complete = {
+        "properties": ("SELECT * FROM properties" + clause + " ORDER BY place,name", params),
+        "households": ("SELECT * FROM households" + clause + " ORDER BY place,surname", params),
+        "businesses": ("SELECT * FROM businesses" + clause + " ORDER BY place,name", params),
+        "politics": ("SELECT * FROM political_bodies" + clause + " ORDER BY place,name", params),
+        "groups": ("SELECT * FROM social_groups" + clause + " ORDER BY place,name", params),
+        "people": ("SELECT nd.*,n.name,n.loc,n.disposition FROM npc_development nd "
+                   "JOIN npcs n ON n.id=nd.npc " +
+                   ("WHERE n.loc LIKE ? " if place else "") + "ORDER BY n.loc,n.name", params),
+    }
+    payload = {"ok": True, "place": a.place}
+    counts = {}
+    for name, (sql, sql_params) in complete.items():
+        payload[name] = rows(con, sql, sql_params)
+        counts[name] = len(payload[name])
+
+    pulses = rows(con, "SELECT * FROM world_pulses" + clause + " ORDER BY day DESC,id DESC", params)
+    counts["recent_world_motion"] = len(pulses)
+    payload["recent_world_motion"] = pulses[:limit]
+    payload["counts"] = counts
+    if len(pulses) > limit:
+        payload["omitted_for_size"] = {"recent_world_motion": len(pulses) - limit}
+        payload["omitted_note"] = (
+            f"Showing the {limit} most recent world pulses of {len(pulses)}. Raise --limit or "
+            "narrow with --place before treating the list as the whole history.")
+    payload["note"] = ("These actors have property, pressure, agendas and development "
+                       "independent of the player.")
+    out(payload)
 
 
 def cmd_property(con, a):
@@ -1296,22 +1716,47 @@ def cmd_travel(con, a):
     out(res)
 
 
+def _slug(text):
+    """Place and culture keys are typed by hand at the table. 'The Throat', 'the throat'
+    and 'the_throat' are one name, and the engine should not argue about which."""
+    return re.sub(r"[^a-z0-9]+", " ", (text or "").lower()).strip()
+
+
 def cmd_discover(con, a):
+    res = {"ok": True}
     if a.place:
-        exists = one(con, "SELECT name FROM cities WHERE name LIKE ?", (f"%{a.place}%",)) or \
-                 one(con, "SELECT id FROM regions WHERE id LIKE ?", (f"%{a.place}%",))
-        if not exists:
-            fail(f"no such place '{a.place}'", "check: wa api lookup " + str(a.place))
-        name = exists[0]
-        con.execute("INSERT OR REPLACE INTO discoveries VALUES(?,?,?,?)",
-                    (name, int(save_get(con, "day", 1)), a.how or "reached it", a.note or ""))
-        con.commit()
+        places = [r["name"] for r in con.execute("SELECT name FROM cities")] + \
+                 [r["id"] for r in con.execute("SELECT id FROM regions")]
+        key = _slug(a.place)
+        name = next((p for p in places if _slug(p) == key), None) or \
+            next((p for p in places if key and key in _slug(p)), None)
+        if not name:
+            fail(f"no such place '{a.place}'", "places: " + ", ".join(sorted(places)))
+        prior = one(con, "SELECT * FROM discoveries WHERE place=?", (name,))
+        # Finding a place is a fact about the campaign's history. It is not rewritten by
+        # a second command that happens to name it, and never without --commit.
+        if prior and not a.update:
+            fail(f"'{name}' was already found on day {prior['day_found']}",
+                 "discoveries are not overwritten by accident; pass --update to revise it")
+        entry = {"place": name,
+                 "day_found": prior["day_found"] if prior else int(save_get(con, "day", 1)),
+                 "how": a.how or (prior or {}).get("how") or "reached it",
+                 "notes": a.note if a.note is not None else (prior or {}).get("notes") or ""}
+        res.update({"place": name, "revises": prior, "entry": entry,
+                    "committed": bool(a.commit)})
+        if a.commit:
+            con.execute("INSERT OR REPLACE INTO discoveries VALUES(?,?,?,?)",
+                        (entry["place"], entry["day_found"], entry["how"], entry["notes"]))
+            con.commit()
+        else:
+            res["preview"] = "nothing was written; add --commit to record this discovery"
     found = rows(con, "SELECT * FROM discoveries ORDER BY day_found")
     known = {f["place"] for f in found}
     unknown = [r["name"] for r in con.execute("SELECT name FROM cities") if r["name"] not in known]
-    out({"ok": True, "found": found, "found_count": len(found),
-         "unfound_count": len(unknown), "unfound_sample": unknown[:8],
-         "note": "a place not on this list is one the player has never seen"})
+    res.update({"found": found, "found_count": len(found),
+                "unfound_count": len(unknown), "unfound_sample": unknown[:8],
+                "note": "a place not on this list is one the player has never seen"})
+    out(res)
 
 
 # ----------------------------------------------------------------- succession and population
@@ -1451,9 +1896,15 @@ def cmd_person(con, a):
     name = one(con, "SELECT name FROM name_pools WHERE culture=? ORDER BY RANDOM() LIMIT 1",
                (culture,))
     if not name:
+        known = sorted({r["culture"] for r in con.execute("SELECT culture FROM name_pools")})
+        # 'wa api city' names the faction, not the culture, so 'technocrats' is the natural
+        # thing to type for technocrat_born. Say so rather than making them read the list.
+        want = _slug(culture).replace(" ", "").rstrip("s")
+        near = [c for c in known
+                if want and (_slug(c).replace(" ", "").startswith(want)
+                             or want.startswith(_slug(c).replace(" ", "")))]
         fail(f"no names for culture '{culture}'",
-             "cultures: " + ", ".join(sorted({r["culture"] for r in
-                                              con.execute("SELECT culture FROM name_pools")})))
+             (f"did you mean {near[0]}? " if near else "") + "cultures: " + ", ".join(known))
     def seed(cat):
         r = one(con, "SELECT seed FROM npc_seeds WHERE category=? ORDER BY RANDOM() LIMIT 1", (cat,))
         return r["seed"] if r else None
@@ -1470,23 +1921,70 @@ def cmd_person(con, a):
                          "wa api forge define --table npcs if they matter.")})
 
 
+_DELAY_DICE = re.compile(r"(\d+)\s*d\s*(\d+)\s*([+-]\s*\d+)?")
+_DELAY_RANGE = re.compile(r"(\d+)\s*(?:-|to)\s*(\d+)")
+_DELAY_NUMBER = re.compile(r"(\d+)")
+
+
+def propagation_delay(text) -> dict:
+    """Read a propagation rule's free-text delay as a number of days.
+
+    The column holds the phrasing a GM wrote rather than a number - '1d6+2 days',
+    '3-7 days', '1-4 weeks', 'immediate'. Taking the first bare integer token collapsed
+    every rule onto the same day, so none of the documented timings held. Dice are
+    rolled, ranges are rolled between their ends, and weeks are weeks.
+    """
+    raw = str(text or "").strip().lower()
+    unit = 7 if "week" in raw else 1
+    if not raw or "immediate" in raw or "at once" in raw or "hour" in raw:
+        return {"days": 0, "text": text, "read_as": "immediate"}
+    m = _DELAY_DICE.search(raw)
+    if m:
+        count, sides = int(m.group(1)), int(m.group(2))
+        bonus = int(re.sub(r"\s+", "", m.group(3) or "0"))
+        rolled = sum(random.randint(1, sides) for _ in range(count)) + bonus
+        return {"days": max(0, rolled) * unit, "text": text,
+                "read_as": f"{count}d{sides}" + (f"{bonus:+d}" if bonus else "")}
+    m = _DELAY_RANGE.search(raw)
+    if m:
+        lo, hi = sorted((int(m.group(1)), int(m.group(2))))
+        return {"days": random.randint(lo * unit, hi * unit), "text": text,
+                "read_as": f"{lo}-{hi} " + ("weeks" if unit == 7 else "days")}
+    m = _DELAY_NUMBER.search(raw)
+    if m:
+        return {"days": int(m.group(1)) * unit, "text": text, "read_as": m.group(1)}
+    # A unit with no quantity - a bare 'days' - is still a real interval. Roll it rather
+    # than assert a precision the text does not carry.
+    return {"days": random.randint(1, 6) * unit, "text": text, "read_as": "1d6"}
+
+
 def cmd_ripple(con, a):
     """Propagate a consequence outward, so the world reacts without being reminded."""
     day = int(save_get(con, "day", 1))
-    rules = rows(con, "SELECT * FROM propagation_rules WHERE trigger LIKE ?", (f"%{a.event}%",)) \
-        if a.event else rows(con, "SELECT * FROM propagation_rules")
+    catalogue = rows(con, "SELECT * FROM propagation_rules")
+    if a.event:
+        rules = rows(con, "SELECT * FROM propagation_rules WHERE trigger LIKE ? OR id LIKE ?",
+                     (f"%{a.event}%", f"%{a.event}%"))
+        # An event nothing recognises must refuse, not report success over an empty queue.
+        if not rules:
+            fail(f"no propagation rule matches event '{a.event}'",
+                 "triggers: " + "; ".join(f"{r['id']} ({r['trigger']})" for r in catalogue))
+    else:
+        rules = catalogue
+    if a.commit and not a.subject:
+        fail("a ripple needs a subject to attach the consequence to",
+             'example: --event "named character dies" --subject wick --commit')
     queued = []
     if a.subject and a.commit:
         for r in rules:
-            delay = 3
-            for tok in str(r["delay"]).split():
-                if tok.isdigit():
-                    delay = int(tok)
-                    break
+            delay = propagation_delay(r["delay"])
+            due = day + delay["days"]
             con.execute("""INSERT INTO pending_consequences(due_day,source,kind,detail)
                            VALUES(?,?,?,?)""",
-                        (day + delay, a.subject, r["id"], r["effect"]))
-            queued.append({"rule": r["id"], "due_day": day + delay, "effect": r["effect"]})
+                        (due, a.subject, r["id"], r["effect"]))
+            queued.append({"rule": r["id"], "due_day": due, "delay_days": delay["days"],
+                           "delay": delay["text"], "read_as": delay["read_as"],
+                           "effect": r["effect"]})
         con.commit()
     kin = rows(con, "SELECT * FROM relationships WHERE a LIKE ? OR b LIKE ?",
                (f"%{a.subject}%", f"%{a.subject}%")) if a.subject else []
@@ -1619,7 +2117,10 @@ def cmd_brief(con, a):
     Priority order is deliberate: contradiction risk first, because a scene that
     contradicts established fact is worse than a scene that is thin.
     """
-    budget = a.budget or 1800
+    # `or` would swallow an explicit --budget 0 and hand back the 1800-token default
+    budget = 1800 if a.budget is None else a.budget
+    if budget <= 0:
+        fail("a brief needs a positive token budget", "--budget 1800")
     brief = {"ok": True, "scene": {"place": a.place, "with": a.npc, "about": a.about}}
     candidates = []
 
@@ -1803,13 +2304,35 @@ def cmd_scene(con, a):
         fail("a scene summary must say what happened",
              'example: --summary "Vell hailed over a relay and did not fire."')
     day = int(save_get(con, "day", 1))
+    # Resolve the thread before writing anything: a next-beat aimed at a thread that does
+    # not exist used to vanish silently, which is how continuity quietly goes missing.
+    thread, opened = None, None
+    if a.thread:
+        matches = rows(con, "SELECT id FROM narrative_threads WHERE id=?", (a.thread,)) or rows(
+            con, "SELECT id FROM narrative_threads WHERE id LIKE ? OR title LIKE ?",
+            (f"%{a.thread}%", f"%{a.thread}%"))
+        if len(matches) > 1:
+            fail(f"'{a.thread}' matches more than one thread",
+                 "name one of: " + ", ".join(r["id"] for r in matches))
+        if not matches and not a.new_thread:
+            fail(f"no narrative thread '{a.thread}'",
+                 "threads: " + ", ".join(r["id"] for r in con.execute(
+                     "SELECT id FROM narrative_threads ORDER BY id")) +
+                 "; pass --new-thread to open this one")
+        thread = matches[0]["id"] if matches else a.thread
+        opened = None if matches else thread
     con.execute("INSERT INTO scene_log(day,place,participants,summary,unresolved) VALUES(?,?,?,?,?)",
                 (day, a.place or "", a.participants or "", a.summary, a.unresolved or ""))
-    if a.thread:
+    if opened:
+        con.execute("INSERT INTO narrative_threads(id,title,status,introduced_day,"
+                    "last_touched_day,summary,next_beat,weight) VALUES(?,?,'open',?,?,?,?,1)",
+                    (opened, a.thread_title or opened, day, day, a.summary, a.next_beat))
+    elif thread:
         con.execute("UPDATE narrative_threads SET last_touched_day=?, next_beat=COALESCE(?,next_beat) "
-                    "WHERE id LIKE ?", (day, a.next_beat, f"%{a.thread}%"))
+                    "WHERE id=?", (day, a.next_beat, thread))
     con.commit()
     out({"ok": True, "logged": {"day": day, "place": a.place, "summary": a.summary},
+         "thread": thread, "thread_opened": opened,
          "threads_open": [dict(r) for r in con.execute(
              "SELECT id,title,next_beat FROM narrative_threads WHERE status='open'")]})
 
@@ -1830,9 +2353,12 @@ def _infer_modifiers(con, text):
                          "ORDER BY length(c.phrase) DESC"):
         if r["modifier"] in seen:
             continue
-        pos = t.find(r["phrase"])
-        if pos == -1:
+        # whole words only: a bare substring made "priced" match the cue "ice", so a
+        # negotiation picked up treacherous footing, and "numbers" read as drugged_numb
+        hit = re.search(r"(?<![a-z0-9])" + re.escape(r["phrase"]) + r"(?![a-z0-9])", t)
+        if not hit:
             continue
+        pos = hit.start()
         # a phrase inside a negation means the opposite: "no proper tools" is not proper tools
         preceding = t[max(0, pos - 14):pos]
         if re.search(r"\b(no|not|without|never|lacking|barely any)\s+(\w+\s+)?$", preceding):
@@ -1913,26 +2439,37 @@ def cmd_situation(con, a):
     """Describe a scene in plain language; get the modifiers it implies."""
     chosen, all_matches = _infer_modifiers(con, a.text)
     declared = [c.strip() for c in (a.context or "").split(",") if c.strip()]
+    assumed = not a.skill
     skill_id = a.skill or "gunplay"
     sk = one(con, "SELECT * FROM skills WHERE id LIKE ?", (f"%{skill_id}%",))
-    applies_class = "melee" if (sk and sk["id"] == "brawl") else "ranged"
-    ident_applied, ident_skipped = _identity_effects(con, sk["id"] if sk else skill_id,
-                                                     applies_class, declared)
-    auto = _automatic_mods(con, sk["id"] if sk else skill_id)
+    skill_id = sk["id"] if sk else skill_id
+    ident_applied, ident_skipped = _identity_effects(con, skill_id,
+                                                     _skill_class(skill_id), declared)
+    auto = _automatic_mods(con, skill_id)
     total = (sum(m["value"] for m in chosen) + sum(e["value"] for e in ident_applied)
              + sum(x["value"] for x in auto))
-    out({"ok": True, "description": a.text, "skill": sk["id"] if sk else skill_id,
-         "inferred_modifiers": chosen,
-         "all_phrase_matches": all_matches,
-         "identity_effects": ident_applied,
-         "identity_dormant": ident_skipped,
-         "automatic_penalties": auto,
-         "net_modifier": total,
-         "apply_with": ("wa api resolve --skill %s --mods %s --situation \"%s\""
-                        % (sk["id"] if sk else skill_id,
-                           ",".join(m["modifier"] for m in chosen) or "none",
-                           (a.text or "")[:60])),
-         "note": "nothing here is committed; pass the same text to resolve or shoot"})
+    mods = ",".join(m["modifier"] for m in chosen)
+    res = {"ok": True, "description": a.text, "skill": skill_id,
+           # a scene read as gunplay carries ranged penalties a social scene should not;
+           # the game master has to be able to see the skill was guessed, not given
+           "skill_assumed": assumed,
+           "inferred_modifiers": chosen,
+           "all_phrase_matches": all_matches,
+           "identity_effects": ident_applied,
+           "identity_dormant": ident_skipped,
+           "automatic_penalties": auto,
+           "net_modifier": total,
+           # the suggested command must reproduce this reading exactly, so the whole
+           # description goes through; only the quoting is adjusted for the shell
+           "apply_with": ("wa api resolve --skill %s%s --situation \"%s\""
+                          % (skill_id, f" --mods {mods}" if mods else "",
+                             (a.text or "").replace('"', "'"))),
+           "note": "nothing here is committed; pass the same text to resolve or shoot"}
+    if assumed:
+        res["assumption"] = ("no --skill was given, so gunplay was assumed: ranged "
+                             "modifiers and the sanity band's shooting penalty are "
+                             "included. Pass --skill for a social or technical scene.")
+    out(res)
 
 
 def cmd_promote(con, a):
@@ -1964,8 +2501,14 @@ def cmd_modifiers(con, a):
          "note": "ad hoc modifiers are allowed: --adhoc '-2:improvised grip'"})
 
 
-def _collect_mods(con, mod_csv, adhoc_list):
-    applied, total, unknown, seen = [], 0, [], set()
+def _skill_class(skill_id):
+    """Which family of modifiers a check may legitimately draw on. Everything that is
+    neither shooting nor a brawl is an ordinary task check."""
+    return {"gunplay": "ranged", "brawl": "melee"}.get(skill_id, "skill")
+
+
+def _collect_mods(con, mod_csv, adhoc_list, applies_class=None):
+    applied, total, unknown, seen, mismatched = [], 0, [], set(), []
     for name in [m.strip() for m in (mod_csv or "").split(",") if m.strip()]:
         r = one(con, "SELECT * FROM modifiers WHERE id=?", (name,)) or \
             one(con, "SELECT * FROM modifiers WHERE id LIKE ?", (f"%{name}%",))
@@ -1973,6 +2516,14 @@ def _collect_mods(con, mod_csv, adhoc_list):
             if r["id"] in seen:
                 continue
             seen.add(r["id"])
+            # applies_to is a claim about what the modifier means. A ranged cover bonus
+            # on a social check is a mistake, and a silent one is worse than a refused one.
+            if applies_class and r["applies_to"] not in (applies_class, "any"):
+                mismatched.append({"id": r["id"], "value": r["value"],
+                                   "applies_to": r["applies_to"], "asked_for": applies_class,
+                                   "why": f"{r['id']} applies to {r['applies_to']} checks, "
+                                          f"and this is a {applies_class} check"})
+                continue
             applied.append({"id": r["id"], "value": r["value"], "guidance": r["guidance"],
                             "category": r["category"], "stacks": r["stacks"]})
             total += r["value"]
@@ -1986,15 +2537,40 @@ def _collect_mods(con, mod_csv, adhoc_list):
             unknown.append(item); continue
         applied.append({"id": "adhoc", "value": v, "guidance": why or "game master judgement"})
         total += v
-    return applied, total, unknown
+    return applied, total, unknown, mismatched
+
+
+def _sanity_ranged_penalty(con, san):
+    """The ranged penalty the current sanity band carries, and what it must not undercut.
+
+    Bands run from Steady down to Lost. Only 'Insane' states a number ("-4 ranged");
+    'Psychotic' and 'Lost' are worse but describe seizure and horror instead. Read
+    literally that made a character deeper into madness shoot better than one merely
+    Insane. A band therefore inherits the harshest ranged penalty any gentler band
+    states, which keeps the curve monotonic without inventing a value.
+    """
+    here = band(con, "sanity", san)
+    rows_ = rows(con, "SELECT lo,name,effects FROM bands WHERE kind='sanity' ORDER BY lo")
+    current = next((r for r in rows_ if r["name"] == here["name"]), None)
+    if current is None:
+        return 0, here
+    worst = 0
+    for r in rows_:
+        if r["lo"] < current["lo"]:
+            continue  # more severe than where we are; it does not constrain us
+        match = re.search(r"-(\d+)\s*ranged", r["effects"] or "", re.I)
+        if match:
+            worst = min(worst, -int(match.group(1)))
+    return worst, here
 
 
 def _automatic_mods(con, skill_id):
     """Penalties the world imposes whether or not the game master remembers them."""
     auto = []
     san = int(save_get(con, "sanity", 50))
-    if band(con, "sanity", san)["name"] == "Insane" and skill_id == "gunplay":
-        auto.append({"source": "Insane band", "value": -4})
+    ranged_penalty, sanity_band = _sanity_ranged_penalty(con, san)
+    if ranged_penalty and skill_id == "gunplay":
+        auto.append({"source": f"{sanity_band['name']} band", "value": ranged_penalty})
     for c in con.execute("SELECT c.name,c.effect FROM active_conditions ac "
                          "JOIN conditions c ON c.id=ac.condition"):
         if "-2 to all" in c["effect"] or "-2 everything" in c["effect"]:
@@ -2040,7 +2616,7 @@ def cmd_resolve(con, a):
     if support["unknown"]:
         fail("unknown supporting skill(s)", ", ".join(support["unknown"]))
     parts.extend(support["applied"])
-    applied, _, unknown = _collect_mods(con, a.mods, a.adhoc)
+    applied, _, unknown, mismatched = _collect_mods(con, a.mods, a.adhoc, _skill_class(sk["id"]))
     parts.extend({"source": m["id"], "value": m["value"], "guidance": m["guidance"]} for m in applied)
 
     inferred = []
@@ -2079,6 +2655,9 @@ def cmd_resolve(con, a):
         res["identity_dormant"] = ident_skipped
     if unknown:
         res["unknown_modifiers"] = unknown; res["hint"] = "see: wa api modifiers"
+    if mismatched:
+        res["mismatched_modifiers"] = mismatched
+        res["hint"] = f"see: wa api modifiers --applies {_skill_class(sk['id'])}"
     if a.seconds:
         res["time_cost_seconds"] = a.seconds
     out(res)
@@ -2126,7 +2705,7 @@ def cmd_shoot(con, a):
     if band_row:
         parts.append({"source": f"range {band_row['band']} ({a.distance}m)",
                       "value": band_row["modifier"]})
-    applied, _, unknown = _collect_mods(con, a.mods, a.adhoc)
+    applied, _, unknown, mismatched = _collect_mods(con, a.mods, a.adhoc, applies_class_for(wpn))
     parts.extend({"source": m["id"], "value": m["value"], "guidance": m["guidance"]} for m in applied)
 
     inferred = []
@@ -2184,6 +2763,8 @@ def cmd_shoot(con, a):
                       "note": f"next shot available after {wpn['cycle_seconds']}s"}}
     if unknown:
         res["unknown_modifiers"] = unknown
+    if mismatched:
+        res["mismatched_modifiers"] = mismatched
 
     if hit:
         if not sub:
@@ -2241,7 +2822,21 @@ def cmd_shoot(con, a):
                                 "brief, physical, non-celebratory, and limited to observed facts.")}
             res["narrate"] = ("First person, present tense. Sensation, impact, anatomy, consequence. "
                               "Do not add a second wound or revise the mechanical result.")
-        wnd = one(con, "SELECT * FROM wounds WHERE id=?", (sub["wound_hint"].split(" / ")[0].strip(),))
+        # A structure can offer more than one wound — the cranium lists
+        # "skull_pen / skull_blunt" — and taking the first regardless of what struck it
+        # made a club produce a fatal gunshot wound. Pick by the weapon's damage type,
+        # and fall back to the first candidate when nothing in the table matches.
+        candidates = [hint.strip() for hint in sub["wound_hint"].split("/") if hint.strip()]
+        wanted = WEAPON_MECHANISM.get((wpn["damage_type"] or "").lower())
+        wnd = None
+        if wanted and len(candidates) > 1:
+            for candidate in candidates:
+                row = one(con, "SELECT * FROM wounds WHERE id=?", (candidate,))
+                if row and row["mechanism"] in (wanted, "any"):
+                    wnd = row
+                    break
+        if wnd is None and candidates:
+            wnd = one(con, "SELECT * FROM wounds WHERE id=?", (candidates[0],))
         if wnd:
             res["wound"] = dict(wnd)
             res["medical_reality"] = {
@@ -2291,6 +2886,35 @@ def cmd_anatomy(con, a):
          "aim_tables": [r["aim"] for r in con.execute("SELECT DISTINCT aim FROM hit_distribution")]})
 
 
+# Commands the character themself performs: dice come off their sheet, or their
+# body moves through time and place. A corpse does none of it. `act` and `wound`
+# are gated only when committing, because their previews are legitimate lookups
+# for an NPC. Everything else — state, roster, origins, create, treat, elapse,
+# and every world or lore query — stays reachable, so the death can be narrated,
+# a crewmate can still try, and a successor can be rolled.
+REQUIRES_A_LIVING_CHARACTER = {
+    "roll", "skill", "attack", "resolve", "shoot", "turn",
+    "sleep", "travel", "discover", "cover",
+}
+REQUIRES_A_LIVING_CHARACTER_TO_COMMIT = {"act", "wound"}
+
+
+def refuse_if_dead(con, a):
+    """Permadeath is real. The engine refuses rather than quietly resolving a corpse's action."""
+    cmd = a.cmd
+    if cmd in REQUIRES_A_LIVING_CHARACTER_TO_COMMIT and not getattr(a, "commit", False):
+        return
+    if cmd not in REQUIRES_A_LIVING_CHARACTER and cmd not in REQUIRES_A_LIVING_CHARACTER_TO_COMMIT:
+        return
+    if int(save_get(con, "hp", 1) or 0) > 0:
+        return
+    who = save_get(con, "character", "the character")
+    fail(f"{who} is at zero hit points and cannot act",
+         "permadeath applies: `wa api state` to confirm, `wa api roster` for who has played, "
+         "then `wa api origins` and `wa api create --origin <id> --successor --commit "
+         "--fate ... --epitaph ...` to continue the campaign")
+
+
 COMMANDS = {
     "state": cmd_state, "roll": cmd_roll, "skill": cmd_skill, "attack": cmd_attack,
     "act": cmd_act, "wound": cmd_wound, "treat": cmd_treat, "clock": cmd_clock, "turn": cmd_turn,
@@ -2299,7 +2923,7 @@ COMMANDS = {
     "modifiers": cmd_modifiers, "resolve": cmd_resolve, "shoot": cmd_shoot,
     "weapons": cmd_weapons, "anatomy": cmd_anatomy,
     "situation": cmd_situation, "promote": cmd_promote,
-    "vitals": cmd_vitals, "sleep": cmd_sleep, "elapse": cmd_elapse,
+    "vitals": cmd_vitals, "consume": cmd_consume, "sleep": cmd_sleep, "elapse": cmd_elapse,
     "group": cmd_group, "flight": cmd_flight, "rig": cmd_rig, "party": cmd_party,
     "city": cmd_city, "map": cmd_map, "cover": cmd_cover, "travel": cmd_travel,
     "society": cmd_society, "property": cmd_property,
@@ -2344,6 +2968,7 @@ def main(argv=None):
     w = sub.add_parser("wound"); w.add_argument("--location", required=True)
     w.add_argument("--mechanism", default="any"); w.add_argument("--commit", action="store_true")
     trt = sub.add_parser("treat"); trt.add_argument("--id", type=int)
+    trt.add_argument("--condition", help="treat an active condition instead of a wound")
     trt.add_argument("--note"); trt.add_argument("--commit", action="store_true")
     cl = sub.add_parser("clock"); cl.add_argument("actions", nargs="+")
     t = sub.add_parser("turn"); t.add_argument("--action", required=True)
@@ -2387,7 +3012,10 @@ def main(argv=None):
     si.add_argument("--context")
     pr = sub.add_parser("promote"); pr.add_argument("--threshold", type=int, default=2)
     br = sub.add_parser("brief"); br.add_argument("--place"); br.add_argument("--npc")
-    br.add_argument("--about"); br.add_argument("--budget", type=int)
+    br.add_argument("--about")
+    br.add_argument("--budget", type=int,
+                    help="maximum size of the brief in TOKENS (default 1800). Note "
+                         "`wa context --budget` counts characters instead.")
     sub.add_parser("origins")
     cr = sub.add_parser("create"); cr.add_argument("--origin"); cr.add_argument("--name")
     cr.add_argument("--successor", action="store_true"); cr.add_argument("--commit", action="store_true")
@@ -2413,8 +3041,14 @@ def main(argv=None):
     sc = sub.add_parser("scene"); sc.add_argument("--summary", required=True)
     sc.add_argument("--place"); sc.add_argument("--participants"); sc.add_argument("--unresolved")
     sc.add_argument("--thread"); sc.add_argument("--next-beat", dest="next_beat")
+    sc.add_argument("--new-thread", dest="new_thread", action="store_true")
+    sc.add_argument("--thread-title", dest="thread_title")
     sub.add_parser("threads")
     sub.add_parser("vitals")
+    cs = sub.add_parser("consume")
+    cs.add_argument("--water", action="store_true"); cs.add_argument("--food", action="store_true")
+    cs.add_argument("--source", help="where it came from, when none is carried")
+    cs.add_argument("--commit", action="store_true")
     sl = sub.add_parser("sleep"); sl.add_argument("--hours", type=float, default=8)
     sl.add_argument("--rough", action="store_true"); sl.add_argument("--commit", action="store_true")
     el = sub.add_parser("elapse"); el.add_argument("--hours", type=float, default=1)
@@ -2432,6 +3066,9 @@ def main(argv=None):
     ci = sub.add_parser("city"); ci.add_argument("city", nargs="?")
     mp = sub.add_parser("map"); mp.add_argument("--place")
     so = sub.add_parser("society"); so.add_argument("--place")
+    so.add_argument("--limit", type=int,
+                    help="rows shown per section (default 25). Anything beyond it is reported "
+                         "under omitted_for_size rather than dropped silently.")
     po = sub.add_parser("property"); po.add_argument("--id"); po.add_argument("--transfer")
     po.add_argument("--owner-type", choices=("person", "household", "group", "faction"))
     po.add_argument("--why"); po.add_argument("--commit", action="store_true")
@@ -2441,7 +3078,9 @@ def main(argv=None):
     tv.add_argument("--origin"); tv.add_argument("--destination")
     tv.add_argument("--uncharted", action="store_true"); tv.add_argument("--commit", action="store_true")
     ds = sub.add_parser("discover"); ds.add_argument("--place"); ds.add_argument("--how")
-    ds.add_argument("--note")
+    ds.add_argument("--note"); ds.add_argument("--commit", action="store_true")
+    ds.add_argument("--update", action="store_true",
+                    help="deliberately revise a discovery that is already on the record")
     a = p.parse_args(argv)
 
     try:
@@ -2449,6 +3088,7 @@ def main(argv=None):
     except SystemExit as ex:
         fail(str(ex), "run: python3 db/build.py --from-dump")
     try:
+        refuse_if_dead(con, a)
         COMMANDS[a.cmd](con, a)
     except SystemExit:
         raise

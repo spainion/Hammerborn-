@@ -244,7 +244,9 @@ def build(budget: int = 24000):
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser()
-    p.add_argument("--budget", type=int, default=24000)
+    p.add_argument("--budget", type=int, default=24000,
+                   help="maximum size of the pack in CHARACTERS (roughly a quarter as many "
+                        "tokens). Note `wa api brief --budget` counts tokens instead.")
     a = p.parse_args()
     mp, jp, n = build(a.budget)
     print(f"wrote {mp} ({n:,} chars, roughly {n // 4:,} tokens)")

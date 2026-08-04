@@ -315,10 +315,59 @@ def split(s, n):
     p = s.split("|")
     return p + [""] * (n - len(p))
 
+# Commands that index their arguments positionally: how many they need, and what they are.
+# Without this the console answers a missing argument with an IndexError traceback.
+USAGE = {
+    "roll": (1, "<attr> [dc]"),
+    "check": (1, "<dc>"),
+    "encounter": (1, "<region>"),
+    "hurt": (1, "<amount>"),
+    "heal": (1, "<amount>"),
+    "sanity": (1, "<delta> [reason]"),
+    "morality": (1, "<delta> [reason]"),
+    "omega": (1, "<delta>"),
+    "item": (2, "<item> <qty> [note]"),
+    "drop": (1, "<item>"),
+    "threat": (2, "<threat> <detail>"),
+    "rep": (2, "<faction> <delta>"),
+    "skill": (1, "<skill> [dc]"),
+    "attack": (1, "<zone> [skill]"),
+    "condition": (1, "<condition> [clear]"),
+    "enemy": (1, "<name>"),
+    "travel": (1, "<region>"),
+    "region": (1, "<region>"),
+    "market": (1, "<city>"),
+    "xp": (1, "<amount>"),
+    "train": (1, "<skill>"),
+    "repair": (1, "<system>"),
+}
+
+# Console commands the character performs, or that would restore them. Mirrors
+# REQUIRES_A_LIVING_CHARACTER in api.py. `hurt`, `day`, `log`, `rep` and every read-only
+# command stay open, so a death can still be recorded and narrated.
+NEEDS_A_LIVING_CHARACTER = {
+    "heal", "rest", "roll", "check", "skill", "attack", "travel",
+    "encounter", "enemy", "train", "xp", "move",
+}
+
+
 def main():
     a = sys.argv[1:]
     if not a: print(__doc__); return
     k = a[0]
+    if k in USAGE and len(a) - 1 < USAGE[k][0]:
+        needed, shape = USAGE[k]
+        print(f"usage: wa {k} {shape}")
+        print(f"  {k} needs {needed} argument{'s' if needed > 1 else ''}; got {len(a) - 1}.")
+        sys.exit(1)
+    # The JSON API refuses these at zero hit points; the console has to agree, or `wa rest`
+    # and `wa heal` quietly undo a permadeath the rest of the engine has already recorded.
+    if k in NEEDS_A_LIVING_CHARACTER and int(get("hp") or 0) <= 0:
+        print(f"{get('character') or 'the character'} is at zero hit points; '{k}' is refused.")
+        print("  permadeath applies. `wa status` to confirm, `wa api roster` for who has played,")
+        print("  then `wa api origins` and `wa api create --origin <id> --successor --commit`")
+        print("  --fate '...' --epitaph '...' to continue the campaign.")
+        sys.exit(1)
     if   k == "status": cmd_status()
     elif k == "look": cmd_look(" ".join(a[1:]))
     elif k == "city":
@@ -357,7 +406,9 @@ def main():
     elif k == "sanity": cmd_sanity(a[1], " ".join(a[2:]))
     elif k == "morality": cmd_morality(a[1], " ".join(a[2:]))
     elif k == "omega":
-        o = int(get("omega")) + int(a[1]); setv("omega", max(0, o)); print(f"{o} Omega")
+        # print what was stored, not what was asked for: this used to report a debt the
+        # database had already clamped away, and every later price came off a phantom number
+        o = max(0, int(get("omega")) + int(a[1])); setv("omega", o); print(f"{o} Omega")
     elif k == "day": cmd_day(a[1] if len(a) > 1 else 1)
     elif k == "move": setv("location", " ".join(a[1:])); print("moved:", get("location")); logit("moved to " + get("location"))
     elif k == "log": logit(" ".join(a[1:])); print("logged")
@@ -374,13 +425,26 @@ def main():
     elif k == "add-lore":
         p = split(a[1], 4); q("INSERT OR REPLACE INTO lore VALUES(?,?,?,?)", p); con.commit(); print("lore added")
     elif k == "add-npc":
-        p = split(a[1], 6); q("INSERT OR REPLACE INTO npcs VALUES(?,?,?,?,?,0,?)", p); con.commit(); print("npc added")
+        # name the columns: a positional INSERT breaks the moment the table grows one
+        p = split(a[1], 6)
+        q("INSERT OR REPLACE INTO npcs(id,name,status,loc,disposition,ghost,note) "
+          "VALUES(?,?,?,?,?,0,?)", p); con.commit(); print("npc added")
     elif k == "add-rule":
         p = split(a[1], 2); q("INSERT INTO rules(category,rule) VALUES(?,?)", p); con.commit(); print("rule added")
     elif k == "add-hook":
         p = split(a[1], 3); cd = None if p[2] in ("-", "") else int(p[2])
         q("INSERT OR REPLACE INTO hooks(id,hook,clock_days) VALUES(?,?,?)", (p[0], p[1], cd)); con.commit(); print("hook added")
     elif k == "item":
+        # `wa item glorpwidget 5` used to succeed and leave the audit warning about an
+        # inventory row nothing defines. Trade goods are legitimate stock too, so accept
+        # either and refuse the rest while the GM is still here to fix it.
+        known = q("SELECT 1 FROM items WHERE id=? UNION SELECT 1 FROM trade_goods WHERE id=?",
+                  (a[1], a[1])).fetchone()
+        if not known:
+            print(f"no item or trade good '{a[1]}'")
+            print("  define it first: wa api forge define --table items --data '{...}' --why '...'")
+            print("  or list what exists: wa api lookup " + a[1])
+            sys.exit(1)
         q("INSERT INTO inventory VALUES(?,?,?) ON CONFLICT(item) DO UPDATE SET qty=excluded.qty,note=excluded.note",
           (a[1], a[2], " ".join(a[3:]))); con.commit(); print("inventory updated")
     elif k == "drop":
@@ -390,9 +454,20 @@ def main():
     elif k == "clear-threat":
         q("DELETE FROM threats WHERE threat LIKE ?", (f"%{' '.join(a[1:])}%",)); con.commit(); print("threat cleared")
     elif k == "rep":
-        q("UPDATE factions SET player_rep=player_rep+? WHERE id LIKE ?", (int(a[2]), f"%{a[1]}%")); con.commit()
-        r = q("SELECT id,player_rep FROM factions WHERE id LIKE ?", (f"%{a[1]}%",)).fetchone()
-        print(f"{r['id']} rep now {r['player_rep']:+d}"); logit(f"rep {r['id']} {int(a[2]):+d}")
+        hits = q("SELECT id,player_rep FROM factions WHERE id LIKE ?", (f"%{a[1]}%",)).fetchall()
+        if not hits:
+            print(f"no faction matching '{a[1]}'")
+            print("  known: " + ", ".join(r["id"] for r in q("SELECT id FROM factions")))
+            sys.exit(1)
+        delta = int(a[2])
+        for r in hits:
+            # standing runs -100..100; letting it drift past that breaks the audit
+            new = max(-100, min(100, r["player_rep"] + delta))
+            q("UPDATE factions SET player_rep=? WHERE id=?", (new, r["id"]))
+            clamped = "  (clamped; standing runs -100..100)" if new != r["player_rep"] + delta else ""
+            print(f"{r['id']} rep now {new:+d}{clamped}")
+            logit(f"rep {r['id']} {delta:+d} -> {new}")
+        con.commit()
     elif k == "skill": cmd_skill(a[1], a[2] if len(a) > 2 else None)
     elif k == "attack": cmd_attack(a[1], a[2] if len(a) > 2 else "gunplay")
     elif k == "zones":
